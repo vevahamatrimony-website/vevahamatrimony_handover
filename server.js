@@ -119,6 +119,7 @@ app.use('/api/signal', require('./routes/signal'));
 app.use('/api/contact-message', require('./routes/contact'));
 app.use('/api/astro-match', require('./routes/astro-match'));
 // Admin specialized API endpoints
+app.use('/api/admin', require('./routes/admin'));
 app.use('/api', require('./routes/admin-upload'));
 
 // ══════════════════════════════════════════════════════════════
@@ -164,6 +165,10 @@ app.get('/favicon.ico', (req, res) => {
         if (err) res.redirect('/images/vevaha-logo.png');
     });
 });
+
+// Admin portal direct route shortcuts
+app.get('/admin', (req, res) => res.sendFile(path.join(staticPath, 'admin.html')));
+app.get('/admin/login', (req, res) => res.sendFile(path.join(staticPath, 'admin-login.html')));
 
 app.use(express.static(staticPath));
 
