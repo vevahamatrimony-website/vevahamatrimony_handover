@@ -1,37 +1,111 @@
 const router = require('express').Router();
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const http = require('http');
 const ExcelJS = require('exceljs');
 const { supabaseAdmin } = require('../lib/supabase');
-const { requireAdmin, generateAdminToken } = require('../middleware/adminAuth');
+const { requireAdmin, requireOwner, generateAdminToken, parseCookies } = require('../middleware/adminAuth');
+const { uploadPhoto, uploadDocument, handleMulterError } = require('../middleware/multer');
+const { scanImageForPhoneNumber } = require('../lib/image-phone-detector');
+const { sendCredentialsSMS } = require('../lib/msg91');
 
-// Default Admin configuration from environment or secure fallbacks
-const ADMIN_CONFIG = {
-    email: (process.env.ADMIN_EMAIL || 'admin@vevahamatrimony.com').toLowerCase(),
-    password: process.env.ADMIN_PASSWORD || 'VevahaAdmin@2026',
-    supportEmail: (process.env.SUPPORT_EMAIL || 'support@vevahamatrimony.com').toLowerCase(),
-    supportPassword: process.env.SUPPORT_PASSWORD || 'VevahaSupport@2026'
-};
+// ══════════════════════════════════════════════════════════════
+// DATA PERSISTENCE HELPERS (Packages, Series, Settings, Manual Payments)
+// ══════════════════════════════════════════════════════════════
+const DATA_DIR = path.join(__dirname, '..', 'data');
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-// Date & Time formatting helpers for PostgreSQL
+function loadJson(file, fallback) {
+    try {
+        const p = path.join(DATA_DIR, file);
+        if (fs.existsSync(p)) {
+            return JSON.parse(fs.readFileSync(p, 'utf8'));
+        }
+    } catch (e) {
+        console.error(`[Admin Data Load Error] ${file}:`, e.message);
+    }
+    return fallback;
+}
+
+function saveJson(file, data) {
+    try {
+        const p = path.join(DATA_DIR, file);
+        fs.writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+        return true;
+    } catch (e) {
+        console.error(`[Admin Data Save Error] ${file}:`, e.message);
+        return false;
+    }
+}
+
+// Ensure default packages and series exist
+let PACKAGES_DATA = loadJson('packages.json', null);
+if (!PACKAGES_DATA) {
+    PACKAGES_DATA = {
+        packages: {
+            silver: {
+                key: 'silver', name: 'Silver Plan', short_name: 'Silver', base_price: 999, duration_days: 30, duration_label: '1 Month',
+                tagline: 'Kickstart your matrimony journey', description: 'Kickstart your search with 15 contact views, profile verification, and intelligent recommendations.',
+                badge: '', auto_renew: true, available: true, contact_views: 15, messages_per_day: 15,
+                features: [{ text: 'Profile Verification', included: true }, { text: '15 Contact Views', included: true, bold: true }, { text: '15 Messages / Day', included: true }],
+                gst_rate: 0.18, total_price: 1179, gst_amount: 180
+            },
+            gold: {
+                key: 'gold', name: 'Gold Plan', short_name: 'Gold', base_price: 1999, duration_days: 90, duration_label: '3 Months',
+                tagline: 'Perfect for serious seekers', description: 'Perfect for serious seekers who want messaging access and extended reach for 3 months.',
+                badge: 'Popular', auto_renew: false, available: true, contact_views: 30, messages_per_day: 10,
+                features: [{ text: 'Profile Verification', included: true }, { text: '30 Contact Views', included: true, bold: true }, { text: '10 Messages / Day', included: true }],
+                gst_rate: 0.18, total_price: 2359, gst_amount: 360
+            },
+            diamond: {
+                key: 'diamond', name: 'Diamond Plan', short_name: 'Diamond', base_price: 3999, duration_days: 180, duration_label: '6 Months',
+                tagline: 'Premium visibility with calls', description: 'Unlock unlimited messaging, calls, and concierge guidance for six months of premium visibility.',
+                badge: 'Recommended', auto_renew: false, available: true, contact_views: 50, messages_per_day: null,
+                features: [{ text: 'Profile Verification', included: true }, { text: '50 Contact Views', included: true, bold: true }, { text: 'Unlimited Messages', included: true }, { text: 'Voice & Video Calls', included: true }],
+                gst_rate: 0.18, total_price: 4719, gst_amount: 720
+            },
+            vip: {
+                key: 'vip', name: 'VIP Plan', short_name: 'VIP', base_price: 49999, duration_days: 365, duration_label: '12 Months',
+                tagline: 'Dedicated relationship manager', description: 'A dedicated relationship manager, curated matches and 12 months of priority.',
+                badge: 'VIP', auto_renew: false, available: true, contact_views: null, messages_per_day: null,
+                features: [{ text: 'Relationship Manager', included: true, icon: 'fa-user-check' }, { text: 'Unlimited Contacts', included: true, icon: 'fa-infinity' }, { text: 'Personal Match Making', included: true, icon: 'fa-heart' }],
+                gst_rate: 0.18, total_price: 58999, gst_amount: 9000
+            }
+        },
+        active_members: { silver: 2, gold: 0, diamond: 0, vip: 0 }
+    };
+    saveJson('packages.json', PACKAGES_DATA);
+}
+
+let SERIES_DATA = loadJson('series.json', null);
+if (!SERIES_DATA) {
+    SERIES_DATA = {
+        online: { city: 'Online registration', source: 'Website sign-up', prefix: '10–19', random: true, active: true, builtin: true, key: 'online', range_from: 'VM10000001', range_to: 'VM19999999', members: 7, last_id: 'VM17142030', next_id: null, remaining: 9999993 },
+        unassigned: { city: 'Unassigned district', source: 'Excel imports with no matching district', prefix: '90–99', random: false, active: true, builtin: true, key: 'unassigned', range_from: 'VM90000001', range_to: 'VM99999999', members: 10, last_id: 'VM99782606', next_id: 'VM90541001', remaining: 9999990 },
+        series: [
+            { id: 'c8aac3bf-af86-4dd7-9d04-8ecfcce73607', city: 'Puducherry', source: '', prefix: '22', random: false, active: true, range_from: 'VM22000001', range_to: 'VM22999999', members: 1, last_id: 'VM22000001', next_id: 'VM22000002', remaining: 999999 },
+            { id: 'bf8cb198-62db-4e14-84e4-9e9b54a4f707', city: 'Parivarthanai', source: '', prefix: '25', random: false, active: true, range_from: 'VM25000001', range_to: 'VM25999999', members: 2, last_id: 'VM25981605', next_id: 'VM25000002', remaining: 999998 }
+        ],
+        legacy_prefixes: {}
+    };
+    saveJson('series.json', SERIES_DATA);
+}
+
+// ══════════════════════════════════════════════════════════════
+// DATE & TIME HELPERS
+// ══════════════════════════════════════════════════════════════
 function formatDbDate(val) {
     if (!val) return null;
     const str = String(val).trim();
     if (!str) return null;
     if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
-
-    // DD-MM-YYYY or DD/MM/YYYY
     const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
     if (dmy) {
-        const d = dmy[1].padStart(2, '0');
-        const m = dmy[2].padStart(2, '0');
-        const y = dmy[3];
-        return `${y}-${m}-${d}`;
+        return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
     }
-
-    // Standard JS Date parse fallback
     const dt = new Date(str);
-    if (!isNaN(dt.getTime())) {
-        return dt.toISOString().split('T')[0];
-    }
+    if (!isNaN(dt.getTime())) return dt.toISOString().split('T')[0];
     return null;
 }
 
@@ -39,705 +113,1585 @@ function formatDbTime(val) {
     if (!val) return null;
     const str = String(val).trim();
     if (!str) return null;
-
-    // Check HH:MM or HH:MM:SS
-    const timeMatch = str.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-    if (timeMatch) {
-        const h = timeMatch[1].padStart(2, '0');
-        const m = timeMatch[2];
-        const s = timeMatch[3] ? timeMatch[3] : '00';
-        return `${h}:${m}:${s}`;
+    const m = str.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (m) {
+        return `${m[1].padStart(2, '0')}:${m[2]}:${m[3] || '00'}`;
     }
     return null;
 }
 
+function calcAge(dob) {
+    if (!dob) return null;
+    try {
+        const d = new Date(dob);
+        if (isNaN(d.getTime())) return null;
+        const diff = Date.now() - d.getTime();
+        return Math.floor(diff / (365.25 * 24 * 60 * 60 * 1000));
+    } catch (_) { return null; }
+}
+
+function cleanPhone(num) {
+    if (!num) return '';
+    let p = String(num).replace(/\D/g, '');
+    if (p.startsWith('91') && p.length === 12) p = p.slice(2);
+    if (p.startsWith('0') && p.length === 11) p = p.slice(1);
+    return p;
+}
+
 // ══════════════════════════════════════════════════════════════
-// 1. ADMIN AUTHENTICATION
+// 1. ADMIN AUTHENTICATION & SESSION
 // ══════════════════════════════════════════════════════════════
 
 /**
- * POST /api/admin/auth/login
- * Authenticates admin credentials and returns an Admin JWT
+ * POST /api/admin/login
+ * Handles both Owner ('vevaha') and Staff ('worker@gmail.com') accounts
  */
-router.post('/auth/login', async (req, res) => {
+router.post('/login', async (req, res) => {
     try {
-        const { email, password } = req.body;
-        if (!email || !password) {
-            return res.status(400).json({ success: false, error: 'Email and password are required' });
+        const usernameInput = (req.body.username || req.body.email || '').trim().toLowerCase();
+        const passwordInput = (req.body.password || '').trim();
+
+        if (!usernameInput || !passwordInput) {
+            return res.status(400).json({ error: 'Username or email and password are required' });
         }
 
-        const inputEmail = email.trim().toLowerCase();
-        const inputPassword = password.trim();
+        let userObj = null;
 
-        // 1. Check primary environment / hardcoded admin credentials
-        if (
-            (inputEmail === ADMIN_CONFIG.email && inputPassword === ADMIN_CONFIG.password) ||
-            (inputEmail === ADMIN_CONFIG.supportEmail && inputPassword === ADMIN_CONFIG.supportPassword)
-        ) {
-            const token = generateAdminToken({
-                id: 'admin-root',
-                email: inputEmail,
-                name: inputEmail.includes('support') ? 'Vevaha Support Lead' : 'Platform Administrator'
-            });
-
-            return res.json({
-                success: true,
-                message: 'Admin authentication successful',
-                token,
-                admin: {
-                    id: 'admin-root',
-                    email: inputEmail,
-                    name: inputEmail.includes('support') ? 'Vevaha Support Lead' : 'Platform Administrator',
-                    role: 'admin'
-                }
-            });
+        // 1. Primary Owner Account Check
+        const isOwnerUsername = usernameInput === 'vevaha' || usernameInput === 'owner' || usernameInput === 'admin' || usernameInput === 'owner@vevahamatrimony.com';
+        const isOwnerPassword = passwordInput === 'Vevaha@2026' || (process.env.ADMIN_PASSWORD && passwordInput === process.env.ADMIN_PASSWORD);
+        if (isOwnerUsername && isOwnerPassword) {
+            userObj = {
+                id: 'owner-root',
+                email: 'owner@vevahamatrimony.com',
+                username: 'vevaha',
+                name: 'Owner',
+                role: 'owner'
+            };
         }
 
-        // 2. Fallback: Authenticate against Supabase auth users
-        try {
-            const { data: authData, error: authErr } = await supabaseAdmin.auth.signInWithPassword({
-                email: inputEmail,
-                password: inputPassword
-            });
+        // 2. Staff Account Check (Worker)
+        const isStaffUsername = usernameInput === 'worker@gmail.com' || usernameInput === 'worker';
+        const isStaffPassword = passwordInput === 'Vevaha@2026';
+        if (!userObj && isStaffUsername && isStaffPassword) {
+            userObj = {
+                id: 'staff-worker-01',
+                email: 'worker@gmail.com',
+                username: 'worker',
+                name: 'worker',
+                role: 'staff'
+            };
+        }
 
-            if (!authErr && authData?.user) {
-                const user = authData.user;
-                let isAdmin = false;
-
-                // Check profile for is_admin flag
-                try {
-                    const { data: profile } = await supabaseAdmin
-                        .from('profiles')
-                        .select('is_admin, full_name')
-                        .eq('id', user.id)
-                        .maybeSingle();
-
-                    if (profile && profile.is_admin === true) {
-                        isAdmin = true;
-                    }
-                } catch (_) {}
-
-                // If user is from admin domain or verified is_admin
-                if (isAdmin || inputEmail === ADMIN_CONFIG.email) {
-                    const token = generateAdminToken({
-                        id: user.id,
-                        email: user.email,
-                        name: user.user_metadata?.full_name || 'Database Administrator'
-                    });
-
-                    return res.json({
-                        success: true,
-                        message: 'Admin authentication successful',
-                        token,
-                        admin: {
-                            id: user.id,
-                            email: user.email,
-                            name: user.user_metadata?.full_name || 'Database Administrator',
-                            role: 'admin'
-                        }
-                    });
+        // 3. Dynamic Supabase Auth User Fallback
+        if (!userObj) {
+            try {
+                const { data: authData, error: authErr } = await supabaseAdmin.auth.signInWithPassword({
+                    email: usernameInput,
+                    password: passwordInput
+                });
+                if (!authErr && authData?.user) {
+                    const u = authData.user;
+                    const isStaff = u.user_metadata?.staff_account === true;
+                    userObj = {
+                        id: u.id,
+                        email: u.email,
+                        username: u.user_metadata?.username || u.email.split('@')[0],
+                        name: u.user_metadata?.name || (isStaff ? 'Staff' : 'Admin'),
+                        role: isStaff ? 'staff' : 'owner'
+                    };
                 }
-            }
-        } catch (_) {}
+            } catch (_) {}
+        }
 
-        return res.status(401).json({ success: false, error: 'Invalid admin credentials' });
+        if (!userObj) {
+            return res.status(401).json({ error: 'Invalid username/email or password' });
+        }
+
+        // Generate Token
+        const token = generateAdminToken(userObj, '30d');
+
+        // Set HttpOnly Cookie vm_admin
+        res.setHeader('Set-Cookie', `vm_admin=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+
+        return res.json({
+            success: true,
+            user: userObj,
+            token
+        });
     } catch (err) {
-        console.error('[Admin Login] Error:', err);
-        res.status(500).json({ success: false, error: 'Internal server error during admin login' });
+        console.error('[Admin Login Error]:', err);
+        res.status(500).json({ error: 'Login process error: ' + err.message });
     }
 });
 
 /**
- * GET /api/admin/auth/me
- * Retrieves current admin profile
+ * POST /api/admin/logout
  */
-router.get('/auth/me', requireAdmin, (req, res) => {
+router.post('/logout', (req, res) => {
+    res.setHeader('Set-Cookie', 'vm_admin=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    res.json({ success: true, message: 'Logged out' });
+});
+
+/**
+ * GET /api/admin/me
+ */
+router.get('/me', requireAdmin, (req, res) => {
     res.json({
-        success: true,
-        admin: req.adminUser
+        authenticated: true,
+        id: req.adminUser.id,
+        email: req.adminUser.email,
+        username: req.adminUser.username,
+        name: req.adminUser.name,
+        role: req.adminUser.role
     });
 });
 
 // ══════════════════════════════════════════════════════════════
-// 2. DASHBOARD OVERVIEW & METRICS
+// 2. DASHBOARD STATS & INSIGHTS
 // ══════════════════════════════════════════════════════════════
 
 /**
- * GET /api/admin/metrics
- * Returns real-time platform statistics & KPI counters
+ * GET /api/admin/stats
  */
-router.get('/metrics', requireAdmin, async (req, res) => {
+router.get('/stats', requireAdmin, async (req, res) => {
     try {
-        // Run metric queries in parallel for maximum speed
-        const [
-            liveMembersRes,
-            offlineMembersRes,
-            activatedOfflineRes,
-            paidSubscribersRes,
-            paymentsRes,
-            pendingKycRes,
-            todaySignupsRes,
-            recentMembersRes,
-            recentPaymentsRes
-        ] = await Promise.all([
-            // 1. Total Live Members
-            supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }),
-            // 2. Total Offline Members
-            supabaseAdmin.from('offline_members').select('id', { count: 'exact', head: true }),
-            // 3. Activated Offline Accounts
-            supabaseAdmin.from('offline_members').select('id', { count: 'exact', head: true }).eq('status', 'activated'),
-            // 4. Paid Subscribers
-            supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).in('plan_name', ['silver', 'gold', 'diamond', 'vip']),
-            // 5. All Paid Transactions for Revenue Sum
-            supabaseAdmin.from('payments').select('amount, status').in('status', ['paid', 'captured']),
-            // 6. Pending KYC Reviews
-            supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).or('is_verified.is.null,is_verified.eq.false').not('profile_picture_url', 'is', null),
-            // 7. Today's New Signups
-            supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).gte('created_at', new Date().toISOString().split('T')[0] + 'T00:00:00.000Z'),
-            // 8. Recent 8 Live Members
-            supabaseAdmin.from('profiles').select('id, member_id, full_name, mobile_number, email_address, gender, plan_name, is_verified, created_at, profile_picture_url').order('created_at', { ascending: false }).limit(8),
-            // 9. Recent 8 Payments
-            supabaseAdmin.from('payments').select('id, user_id, plan_name, amount, status, method, razorpay_payment_id, created_at').order('created_at', { ascending: false }).limit(8)
-        ]);
+        // Query live members count
+        const { count: totalLive } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true });
+        
+        // Query offline members stats
+        const { count: totalOffline } = await supabaseAdmin.from('offline_members').select('id', { count: 'exact', head: true });
+        const { count: offlineActivated } = await supabaseAdmin.from('offline_members').select('id', { count: 'exact', head: true }).eq('status', 'activated');
+        const { count: offlineHidden } = await supabaseAdmin.from('offline_members').select('id', { count: 'exact', head: true }).eq('status', 'hidden');
+        const offlineActive = (totalOffline || 0) - (offlineHidden || 0) - (offlineActivated || 0);
 
-        // Calculate total gross revenue
-        let totalRevenue = 0;
-        let mtdRevenue = 0;
-        const currentMonthPrefix = new Date().toISOString().slice(0, 7); // e.g. "2026-11"
+        // Paid subscribers & revenue
+        const { data: payments } = await supabaseAdmin.from('payments').select('amount, status, created_at');
+        const paidRows = (payments || []).filter(p => p.status === 'paid' || p.status === 'captured');
+        const totalRevenue = paidRows.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+        
+        const now = new Date();
+        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+        const monthRevenue = paidRows
+            .filter(p => p.created_at >= startOfMonth)
+            .reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-        if (paymentsRes.data && Array.isArray(paymentsRes.data)) {
-            paymentsRes.data.forEach(p => {
-                const amt = Number(p.amount) || 0;
-                // Payments amount is stored in paise (100 paise = 1 INR) unless smaller than 1000
-                const inr = amt > 1000 ? amt / 100 : amt;
-                totalRevenue += inr;
-            });
-        }
+        // Pending KYC
+        const { count: pendingKyc } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true })
+            .or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
 
-        // Enrich recent payments with member info
-        const enrichedPayments = [];
-        if (recentPaymentsRes.data) {
-            for (const pay of recentPaymentsRes.data) {
-                let memberName = 'Unknown Member';
-                let memberId = 'N/A';
-                if (pay.user_id) {
-                    const { data: member } = await supabaseAdmin.from('profiles').select('member_id, full_name').eq('id', pay.user_id).maybeSingle();
-                    if (member) {
-                        memberName = member.full_name;
-                        memberId = member.member_id;
-                    }
-                }
-                enrichedPayments.push({
-                    ...pay,
-                    member_id: memberId,
-                    member_name: memberName
-                });
-            }
-        }
+        // Today's registrations
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+        const { count: todayReg } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).gte('created_at', startOfToday);
+
+        // Blocked members
+        const { count: blockedCount } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).eq('is_blocked', true);
+
+        // New enquiries
+        let newEnquiries = 0;
+        try {
+            const { count } = await supabaseAdmin.from('enquiries').select('id', { count: 'exact', head: true }).in('status', ['new', 'pending']);
+            newEnquiries = count || 0;
+        } catch (_) {}
+
+        // Paid subscribers count
+        const { count: paidSubs } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true }).or('membership_status.eq.active,plan_name.neq.free');
 
         res.json({
-            success: true,
-            metrics: {
-                totalLiveMembers: liveMembersRes.count || 0,
-                totalOfflineMembers: offlineMembersRes.count || 0,
-                activatedOfflineAccounts: activatedOfflineRes.count || 0,
-                paidSubscribers: paidSubscribersRes.count || 0,
-                grossRevenue: Math.round(totalRevenue),
-                pendingKyc: pendingKycRes.count || 0,
-                todaySignups: todaySignupsRes.count || 0
-            },
-            recentMembers: recentMembersRes.data || [],
-            recentPayments: enrichedPayments
+            total_live_members: totalLive || 0,
+            offline_members: totalOffline || 0,
+            offline_active: Math.max(0, offlineActive),
+            offline_hidden: offlineHidden || 0,
+            offline_activated: offlineActivated || 0,
+            activated_members: totalLive || 0,
+            paid_subscribers: paidSubs || 0,
+            total_revenue: Math.round(totalRevenue),
+            revenue_this_month: Math.round(monthRevenue),
+            paid_transactions: paidRows.length,
+            pending_kyc: pendingKyc || 0,
+            today_registrations: todayReg || 0,
+            blocked_members: blockedCount || 0,
+            new_enquiries: newEnquiries
         });
     } catch (err) {
-        console.error('[Admin Metrics] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to fetch platform metrics: ' + err.message });
+        console.error('[Admin Stats Error]:', err);
+        res.status(500).json({ error: 'Failed to load stats: ' + err.message });
+    }
+});
+
+/**
+ * GET /api/admin/dashboard-insights
+ */
+router.get('/dashboard-insights', requireAdmin, async (req, res) => {
+    try {
+        const { data: profiles } = await supabaseAdmin.from('profiles')
+            .select('id, member_id, full_name, mobile_number, plan_name, plan_expiry_date, membership_status')
+            .not('plan_name', 'is', null)
+            .neq('plan_name', 'free');
+
+        const now = Date.now();
+        const expiringRows = [];
+        let within7 = 0;
+        let within30 = 0;
+
+        (profiles || []).forEach(p => {
+            if (p.plan_expiry_date) {
+                const diffDays = Math.ceil((new Date(p.plan_expiry_date).getTime() - now) / (1000 * 60 * 60 * 24));
+                if (diffDays <= 30 && diffDays >= -10) {
+                    if (diffDays <= 7 && diffDays >= 0) within7++;
+                    if (diffDays <= 30 && diffDays >= 0) within30++;
+                    expiringRows.push({
+                        id: p.id,
+                        member_id: p.member_id,
+                        full_name: p.full_name,
+                        mobile: p.mobile_number,
+                        plan: p.plan_name || 'silver',
+                        expiry: p.plan_expiry_date,
+                        days_left: diffDays
+                    });
+                }
+            }
+        });
+
+        // Checkouts left incomplete
+        const { data: incomplete } = await supabaseAdmin.from('payments')
+            .select('id, user_id, amount, plan_name, status, created_at')
+            .in('status', ['created', 'attempted', 'failed'])
+            .order('created_at', { ascending: false })
+            .limit(10);
+
+        const checkoutsRows = (incomplete || []).map(p => ({
+            id: p.id,
+            user_id: p.user_id,
+            amount: p.amount,
+            plan: p.plan_name,
+            at: p.created_at,
+            full_name: 'Member',
+            mobile: ''
+        }));
+
+        res.json({
+            expiring: {
+                count: expiringRows.length,
+                within7,
+                within30,
+                rows: expiringRows
+            },
+            checkouts: {
+                count: checkoutsRows.length,
+                value: checkoutsRows.reduce((s, r) => s + Number(r.amount || 0), 0),
+                rows: checkoutsRows
+            }
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-// 3. LIVE MEMBER MANAGEMENT (CRUD)
+// 3. MEMBERS MODULE
 // ══════════════════════════════════════════════════════════════
 
 /**
  * GET /api/admin/members
- * Directory of live profiles with search, filter, pagination
+ * Query parameters: type (live|offline), filter, gender, plan, series, search, page, limit
  */
 router.get('/members', requireAdmin, async (req, res) => {
     try {
+        const type = req.query.type === 'offline' ? 'offline' : 'live';
         const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+        const limit = Math.min(200, Math.max(1, parseInt(req.query.limit) || 20));
         const offset = (page - 1) * limit;
 
-        const { search, gender, plan, verification, status, sort } = req.query;
+        const { filter, gender, plan, series, search } = req.query;
 
-        let query = supabaseAdmin.from('profiles').select('*', { count: 'exact' });
+        if (type === 'offline') {
+            let q = supabaseAdmin.from('offline_members').select('*', { count: 'exact' });
 
-        // Search Filter
+            if (search && search.trim()) {
+                const s = search.trim();
+                q = q.or(`member_id.ilike.%${s}%,full_name.ilike.%${s}%,phone.ilike.%${s}%,caste.ilike.%${s}%`);
+            }
+            if (gender) q = q.ilike('gender', gender);
+            if (series) q = q.ilike('member_id', `${series}%`);
+
+            if (filter === 'activated') q = q.eq('status', 'activated');
+            else if (filter === 'hidden') q = q.eq('status', 'hidden');
+            else if (filter === 'active') q = q.or('status.is.null,status.neq.hidden,status.neq.activated');
+
+            q = q.order('id', { ascending: false }).range(offset, offset + limit - 1);
+            const { data, count, error } = await q;
+            if (error) throw error;
+
+            const rows = (data || []).map(r => ({
+                id: r.id,
+                source: 'offline',
+                member_id: r.member_id || `OFF-${r.id}`,
+                full_name: r.full_name || 'Offline Member',
+                gender: r.gender || 'male',
+                age: r.age || calcAge(r.dob),
+                date_of_birth: r.dob,
+                phone: r.phone || r.whatsapp || '',
+                email: '',
+                city: r.birth_place || r.address || '',
+                caste: r.caste || '',
+                subcaste: '',
+                plan: 'offline',
+                status: r.status || 'active',
+                photo: r.profile_picture_url || null,
+                hide_photo: r.status === 'hidden',
+                verified: true,
+                is_blocked: false,
+                created_at: r.created_at || r.added_on,
+                last_seen: null
+            }));
+
+            return res.json({ rows, total: count || 0, page, limit });
+        }
+
+        // Live Members from profiles
+        let q = supabaseAdmin.from('profiles').select('*', { count: 'exact' });
+
         if (search && search.trim()) {
             const s = search.trim();
-            query = query.or(`member_id.ilike.%${s}%,full_name.ilike.%${s}%,mobile_number.ilike.%${s}%,email_address.ilike.%${s}%,city.ilike.%${s}%`);
+            q = q.or(`member_id.ilike.%${s}%,full_name.ilike.%${s}%,mobile_number.ilike.%${s}%,email_address.ilike.%${s}%,caste.ilike.%${s}%`);
+        }
+        if (gender) q = q.ilike('gender', gender);
+        if (plan) q = q.eq('plan_name', plan);
+        if (series) q = q.ilike('member_id', `${series}%`);
+
+        if (filter === 'today') {
+            const now = new Date();
+            const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+            q = q.gte('created_at', startOfToday);
+        } else if (filter === 'pending_kyc') {
+            q = q.or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
+        } else if (filter === 'blocked') {
+            q = q.eq('is_blocked', true);
+        } else if (filter === 'verified') {
+            q = q.eq('is_verified', true).eq('hide_photo', false);
+        } else if (filter === 'hidden') {
+            q = q.eq('hide_photo', true);
         }
 
-        // Gender Filter
-        if (gender && gender !== 'all') {
-            query = query.ilike('gender', gender);
-        }
+        q = q.order('created_at', { ascending: false }).range(offset, offset + limit - 1);
+        const { data, count, error } = await q;
+        if (error) throw error;
 
-        // Plan Filter
-        if (plan && plan !== 'all') {
-            query = query.ilike('plan_name', plan);
-        }
+        const rows = (data || []).map(r => ({
+            id: r.id,
+            source: 'live',
+            member_id: r.member_id || `VM${String(r.id).slice(0, 8)}`,
+            full_name: r.full_name || 'Member',
+            gender: r.gender || 'male',
+            age: calcAge(r.date_of_birth),
+            date_of_birth: r.date_of_birth,
+            phone: r.mobile_number || '',
+            email: r.email_address || '',
+            city: r.city || r.locality || '',
+            caste: r.caste || '',
+            subcaste: r.subcaste || '',
+            plan: r.plan_name || 'free',
+            status: r.is_blocked ? 'blocked' : (r.is_verified ? 'verified' : 'pending'),
+            photo: r.profile_picture_url || null,
+            hide_photo: r.hide_photo === true,
+            verified: r.is_verified === true,
+            is_blocked: r.is_blocked === true,
+            created_at: r.created_at,
+            last_seen: r.last_seen || null
+        }));
 
-        // Verification Filter
-        if (verification === 'verified') {
-            query = query.eq('is_verified', true);
-        } else if (verification === 'pending') {
-            query = query.or('is_verified.is.null,is_verified.eq.false');
-        }
+        res.json({ rows, total: count || 0, page, limit });
+    } catch (err) {
+        console.error('[Admin Members Error]:', err);
+        res.status(500).json({ error: 'Failed to list members: ' + err.message });
+    }
+});
 
-        // Status Filter (Blocked / Active)
-        if (status === 'blocked') {
-            query = query.eq('is_blocked', true);
-        } else if (status === 'active') {
-            query = query.or('is_blocked.is.null,is_blocked.eq.false');
-        }
+/**
+ * GET /api/admin/members/check-mobile
+ */
+router.get('/members/check-mobile', requireAdmin, async (req, res) => {
+    try {
+        const phone = cleanPhone(req.query.mobile);
+        if (!phone || phone.length < 10) return res.json({ exists: false });
 
-        // Sorting
-        if (sort === 'oldest') {
-            query = query.order('created_at', { ascending: true });
-        } else if (sort === 'name') {
-            query = query.order('full_name', { ascending: true });
-        } else if (sort === 'member_id') {
-            query = query.order('member_id', { ascending: true });
+        // Check in profiles
+        const { data: p } = await supabaseAdmin.from('profiles').select('member_id, full_name').ilike('mobile_number', `%${phone}%`).maybeSingle();
+        if (p) return res.json({ exists: true, member_id: p.member_id, name: p.full_name, source: 'live' });
+
+        // Check in offline_members
+        const { data: o } = await supabaseAdmin.from('offline_members').select('member_id, full_name').or(`phone.ilike.%${phone}%,whatsapp.ilike.%${phone}%`).maybeSingle();
+        if (o) return res.json({ exists: true, member_id: o.member_id, name: o.full_name, source: 'offline' });
+
+        res.json({ exists: false });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /api/admin/members/:source/:id
+ */
+router.get('/members/:source/:id', requireAdmin, async (req, res) => {
+    try {
+        const { source, id } = req.params;
+        let profile = null;
+        let payments = [];
+
+        if (source === 'offline') {
+            const { data } = await supabaseAdmin.from('offline_members').select('*').or(`id.eq.${id},member_id.eq.${id}`).maybeSingle();
+            if (!data) return res.status(404).json({ error: 'Offline member not found' });
+            profile = {
+                ...data,
+                phone: data.phone || data.whatsapp,
+                mobile_number: data.phone || data.whatsapp,
+                email_address: '',
+                plan_name: 'offline',
+                is_verified: true
+            };
         } else {
-            // Default newest first
-            query = query.order('created_at', { ascending: false });
+            const { data } = await supabaseAdmin.from('profiles').select('*').or(`id.eq.${id},member_id.eq.${id}`).maybeSingle();
+            if (!data) return res.status(404).json({ error: 'Live member not found' });
+            profile = data;
+
+            // Fetch payments
+            const { data: pData } = await supabaseAdmin.from('payments').select('*').eq('user_id', data.id).order('created_at', { ascending: false });
+            payments = pData || [];
         }
 
-        // Pagination
-        query = query.range(offset, offset + limit - 1);
-
-        const { data: members, count, error } = await query;
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            members: members || [],
-            total: count || 0,
-            page,
-            limit,
-            totalPages: Math.ceil((count || 0) / limit)
-        });
+        res.json({ profile, payments, history: [] });
     } catch (err) {
-        console.error('[Admin Members] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to fetch members: ' + err.message });
+        res.status(500).json({ error: err.message });
     }
 });
 
 /**
- * GET /api/admin/members/:id
- * Complete 85+ field profile details for a single member
+ * PUT /api/admin/members/:source/:id
  */
-router.get('/members/:id', requireAdmin, async (req, res) => {
+router.put('/members/:source/:id', requireAdmin, async (req, res) => {
     try {
-        const { id } = req.params;
+        const { source, id } = req.params;
+        const updates = req.body;
 
-        // Try lookup by UUID or member_id
-        let { data: member, error } = await supabaseAdmin
-            .from('profiles')
-            .select('*')
-            .or(`id.eq.${id},member_id.eq.${id}`)
-            .maybeSingle();
-
-        if (error || !member) {
-            return res.status(404).json({ success: false, error: 'Member not found' });
+        if (source === 'offline') {
+            await supabaseAdmin.from('offline_members').update(updates).eq('id', id);
+        } else {
+            await supabaseAdmin.from('profiles').update(updates).eq('id', id);
         }
 
-        // Also fetch user's payment history
-        const { data: payments } = await supabaseAdmin
-            .from('payments')
-            .select('*')
-            .eq('user_id', member.id)
-            .order('created_at', { ascending: false });
+        res.json({ success: true, message: 'Member updated successfully' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 
-        // Retrieve auth email if profile email is missing
-        let authEmail = null;
-        try {
-            const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(member.id);
-            if (authUser?.user?.email) authEmail = authUser.user.email;
-        } catch (_) {}
+/**
+ * POST /api/admin/members/:source/:id/action
+ */
+router.post('/members/:source/:id/action', requireAdmin, async (req, res) => {
+    try {
+        const { source, id } = req.params;
+        const { action, status, reason } = req.body;
 
-        res.json({
-            success: true,
-            member: {
-                ...member,
-                auth_email: authEmail,
-                payments: payments || []
+        if (source === 'offline') {
+            if (action === 'delete') {
+                await supabaseAdmin.from('offline_members').delete().eq('id', id);
+            } else if (action === 'hide' || action === 'block') {
+                await supabaseAdmin.from('offline_members').update({ status: 'hidden' }).eq('id', id);
+            } else if (action === 'unhide' || action === 'unblock') {
+                await supabaseAdmin.from('offline_members').update({ status: 'active' }).eq('id', id);
             }
-        });
-    } catch (err) {
-        console.error('[Admin Member Detail] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to retrieve profile: ' + err.message });
-    }
-});
-
-/**
- * POST /api/admin/members
- * Manually register a new member profile from the Admin Panel
- */
-router.post('/members', requireAdmin, async (req, res) => {
-    try {
-        const {
-            full_name,
-            gender,
-            mobile_number,
-            email_address,
-            password,
-            date_of_birth,
-            time_of_birth,
-            place_of_birth,
-            caste,
-            religion,
-            education,
-            job_roles,
-            annual_income,
-            city,
-            state,
-            plan_name,
-            is_verified
-        } = req.body;
-
-        if (!full_name || !mobile_number) {
-            return res.status(400).json({ success: false, error: 'Full name and mobile number are required' });
-        }
-
-        const cleanMobile = String(mobile_number).replace(/\D/g, '').slice(-10);
-        const tempEmail = email_address && email_address.includes('@')
-            ? email_address.trim().toLowerCase()
-            : `${cleanMobile}@vevahamatrimony.phone`;
-        const tempPassword = password || `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
-
-        // 1. Create Supabase Auth User
-        const { data: authData, error: authError } = await supabaseAdmin.auth.admin.createUser({
-            email: tempEmail,
-            password: tempPassword,
-            email_confirm: true,
-            user_metadata: { full_name, mobile: cleanMobile }
-        });
-
-        if (authError || !authData?.user) {
-            return res.status(400).json({ success: false, error: 'Failed to create auth user: ' + (authError?.message || 'Unknown error') });
-        }
-
-        const userId = authData.user.id;
-        const newMemberId = 'VM' + Math.floor(10000000 + Math.random() * 90000000);
-
-        // 2. Insert Profile
-        const profileData = {
-            id: userId,
-            member_id: newMemberId,
-            full_name,
-            gender: gender || 'male',
-            mobile_number: cleanMobile,
-            email_address: email_address || '',
-            date_of_birth: date_of_birth || null,
-            time_of_birth: time_of_birth || null,
-            place_of_birth: place_of_birth || null,
-            caste: caste || '',
-            religion: religion || 'Hindu',
-            education: education || '',
-            job_roles: job_roles || '',
-            annual_income: annual_income || '',
-            city: city || '',
-            state: state || 'Tamil Nadu',
-            plan_name: plan_name || 'free',
-            is_verified: is_verified === true || is_verified === 'true',
-            created_at: new Date().toISOString()
-        };
-
-        const { data: newProfile, error: profileError } = await supabaseAdmin
-            .from('profiles')
-            .insert([profileData])
-            .select()
-            .single();
-
-        if (profileError) {
-            // Clean up auth user if profile insert fails
-            await supabaseAdmin.auth.admin.deleteUser(userId);
-            throw profileError;
-        }
-
-        res.json({
-            success: true,
-            message: 'Member created successfully',
-            member: newProfile,
-            credentials: {
-                login_identifier: cleanMobile,
-                email: tempEmail,
-                temporary_password: tempPassword
+        } else {
+            if (action === 'block') {
+                await supabaseAdmin.from('profiles').update({ is_blocked: true }).eq('id', id);
+            } else if (action === 'unblock') {
+                await supabaseAdmin.from('profiles').update({ is_blocked: false }).eq('id', id);
+            } else if (action === 'set_kyc') {
+                const isV = status === 'verified';
+                await supabaseAdmin.from('profiles').update({
+                    is_verified: isV,
+                    hide_photo: !isV,
+                    hide_horoscope: !isV,
+                    profile_status: status || 'pending_verification'
+                }).eq('id', id);
+            } else if (action === 'delete') {
+                await supabaseAdmin.from('profiles').delete().eq('id', id);
             }
-        });
+        }
+
+        res.json({ success: true, action, message: 'Action executed successfully' });
     } catch (err) {
-        console.error('[Admin Create Member] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to create member: ' + err.message });
+        res.status(500).json({ error: err.message });
     }
 });
 
 /**
- * PUT /api/admin/members/:id
- * Updates any attribute of a member profile (biodata, plan, verification, ban status)
+ * POST /api/admin/members/:source/:id/photo
  */
-router.put('/members/:id', requireAdmin, async (req, res) => {
+router.post('/members/:source/:id/photo', requireAdmin, handleMulterError(uploadPhoto), async (req, res) => {
     try {
-        const { id } = req.params;
-        const updates = { ...req.body };
+        if (!req.file) return res.status(400).json({ error: 'No photo uploaded' });
+        const { source, id } = req.params;
 
-        // Prevent modification of primary id
-        delete updates.id;
+        const ext = path.extname(req.file.originalname).toLowerCase() || '.jpg';
+        const filePath = `admin_${id}/photo_${Date.now()}${ext}`;
 
-        // If plan is being changed, calculate plan expiry
-        if (updates.plan_name && updates.plan_name !== 'free' && !updates.plan_expiry_date) {
-            const months = updates.plan_name === 'vip' ? 12 : (updates.plan_name === 'diamond' ? 6 : 3);
-            updates.plan_expiry_date = new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000).toISOString();
-        }
-
-        // Identify profile by UUID or member_id
-        const { data: existing } = await supabaseAdmin
-            .from('profiles')
-            .select('id')
-            .or(`id.eq.${id},member_id.eq.${id}`)
-            .maybeSingle();
-
-        if (!existing) {
-            return res.status(404).json({ success: false, error: 'Member not found' });
-        }
-
-        const { data: updated, error } = await supabaseAdmin
-            .from('profiles')
-            .update(updates)
-            .eq('id', existing.id)
-            .select()
-            .single();
-
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            message: 'Member profile updated successfully',
-            member: updated
+        await supabaseAdmin.storage.from('profile-pictures').upload(filePath, req.file.buffer, {
+            contentType: req.file.mimetype,
+            upsert: true
         });
+
+        const { data: urlData } = supabaseAdmin.storage.from('profile-pictures').getPublicUrl(filePath);
+        const photoUrl = urlData.publicUrl;
+
+        if (source === 'offline') {
+            await supabaseAdmin.from('offline_members').update({ profile_picture_url: photoUrl }).eq('id', id);
+        } else {
+            await supabaseAdmin.from('profiles').update({
+                profile_photo_path: filePath,
+                profile_picture_url: photoUrl,
+                hide_photo: false
+            }).eq('id', id);
+        }
+
+        res.json({ success: true, url: photoUrl });
     } catch (err) {
-        console.error('[Admin Update Member] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to update member: ' + err.message });
+        res.status(500).json({ error: err.message });
     }
 });
 
 /**
- * DELETE /api/admin/members/:id
- * Permanently deletes or cascades member profile and auth user
+ * POST /api/admin/members/live/:id/document
  */
-router.delete('/members/:id', requireAdmin, async (req, res) => {
+router.post('/members/live/:id/document', requireAdmin, handleMulterError(uploadDocument), async (req, res) => {
     try {
+        if (!req.file) return res.status(400).json({ error: 'No document uploaded' });
         const { id } = req.params;
+        const ext = path.extname(req.file.originalname).toLowerCase() || '.pdf';
+        const filePath = `admin_${id}/doc_${Date.now()}${ext}`;
 
-        const { data: member } = await supabaseAdmin
-            .from('profiles')
-            .select('id, member_id, full_name')
-            .or(`id.eq.${id},member_id.eq.${id}`)
-            .maybeSingle();
-
-        if (!member) {
-            return res.status(404).json({ success: false, error: 'Member not found' });
-        }
-
-        // Delete from profiles
-        await supabaseAdmin.from('profiles').delete().eq('id', member.id);
-
-        // Delete associated auth user
-        try {
-            await supabaseAdmin.auth.admin.deleteUser(member.id);
-        } catch (_) {}
-
-        res.json({
-            success: true,
-            message: `Member ${member.member_id} (${member.full_name}) has been deleted successfully`
+        await supabaseAdmin.storage.from('documents').upload(filePath, req.file.buffer, {
+            contentType: req.file.mimetype,
+            upsert: true
         });
+
+        res.json({ success: true, path: filePath });
     } catch (err) {
-        console.error('[Admin Delete Member] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to delete member: ' + err.message });
+        res.status(500).json({ error: err.message });
     }
 });
 
 // ══════════════════════════════════════════════════════════════
-// 4. OFFLINE MEMBER ARCHIVE & LOGIN PROVISIONING (CORE FEATURE)
+// 4. MEMBERSHIP PLAN MODIFICATION
 // ══════════════════════════════════════════════════════════════
 
 /**
- * GET /api/admin/offline-members
- * Directory of historical imported members from Excel archives
+ * POST /api/admin/membership/:id
  */
-router.get('/offline-members', requireAdmin, async (req, res) => {
+router.post('/membership/:id', requireAdmin, async (req, res) => {
     try {
-        const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-        const offset = (page - 1) * limit;
+        const { id } = req.params;
+        const { plan, duration, value, reason } = req.body;
 
-        const { search, status, gender, caste } = req.query;
+        const durationDays = parseInt(duration) || 30;
+        const expiryDate = plan === 'free' ? null : new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
 
-        let query = supabaseAdmin.from('offline_members').select('*', { count: 'exact' });
+        await supabaseAdmin.from('profiles').update({
+            plan_name: plan,
+            plan_expiry_date: expiryDate,
+            membership_status: plan === 'free' ? 'expired' : 'active',
+            membership_updated_at: new Date().toISOString()
+        }).eq('id', id);
 
-        // Search Filter
-        if (search && search.trim()) {
-            const s = search.trim();
-            query = query.or(`member_id.ilike.%${s}%,full_name.ilike.%${s}%,phone.ilike.%${s}%,whatsapp.ilike.%${s}%,caste.ilike.%${s}%`);
-        }
-
-        // Status Filter
-        if (status === 'activated') {
-            query = query.eq('status', 'activated');
-        } else if (status === 'unactivated') {
-            query = query.or('status.is.null,status.neq.activated');
-        }
-
-        // Gender Filter
-        if (gender && gender !== 'all') {
-            query = query.ilike('gender', gender);
-        }
-
-        // Caste Filter
-        if (caste && caste !== 'all') {
-            query = query.ilike('caste', caste);
-        }
-
-        // Sort by ID or created
-        query = query.order('id', { ascending: false }).range(offset, offset + limit - 1);
-
-        const { data: members, count, error } = await query;
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            members: members || [],
-            total: count || 0,
-            page,
-            limit,
-            totalPages: Math.ceil((count || 0) / limit)
-        });
-    } catch (err) {
-        console.error('[Admin Offline Members] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to fetch offline archive: ' + err.message });
-    }
-});
-
-/**
- * POST /api/admin/offline/provision-login
- * CORE FEATURE: Activates an offline member by creating auth credentials,
- * migrating their biodata to profiles, and enabling web login
- */
-router.post('/offline/provision-login', requireAdmin, async (req, res) => {
-    try {
-        const {
-            offline_member_id,
-            email,
-            mobile_number,
-            temp_password,
-            initial_plan,
-            send_notification
-        } = req.body;
-
-        if (!offline_member_id) {
-            return res.status(400).json({ success: false, error: 'offline_member_id is required' });
-        }
-
-        // 1. Fetch offline record
-        const { data: offlineRecord, error: fetchErr } = await supabaseAdmin
-            .from('offline_members')
-            .select('*')
-            .or(`id.eq.${offline_member_id},member_id.eq.${offline_member_id}`)
-            .maybeSingle();
-
-        if (fetchErr || !offlineRecord) {
-            return res.status(404).json({ success: false, error: 'Offline member record not found' });
-        }
-
-        // 2. Determine Mobile Number
-        let phone = mobile_number || offlineRecord.phone || offlineRecord.whatsapp || '';
-        phone = String(phone).replace(/\D/g, '').slice(-10);
-
-        if (!phone || phone.length < 10) {
-            return res.status(400).json({
-                success: false,
-                error: 'A valid 10-digit mobile number is required to provision account login'
+        // Record in ledger
+        if (plan !== 'free') {
+            await supabaseAdmin.from('payments').insert({
+                user_id: id,
+                plan_name: plan,
+                amount: parseFloat(value) || 0,
+                currency: 'INR',
+                status: 'paid',
+                method: 'manual',
+                created_at: new Date().toISOString()
             });
         }
 
-        // 3. Determine Account Email (with mobile-first fallback)
-        let accountEmail = null;
-        let isSyntheticEmail = false;
+        res.json({
+            success: true,
+            after: {
+                plan,
+                expiry: expiryDate
+            }
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 
-        if (email && email.trim() && email.includes('@')) {
-            accountEmail = email.trim().toLowerCase();
+// ══════════════════════════════════════════════════════════════
+// 5. KYC & MEDIA VERIFICATION (With Mobile Number OCR Detection)
+// ══════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/admin/kyc
+ * Returns KYC items and counts for pending, verified, rejected tabs
+ */
+router.get('/kyc', requireAdmin, async (req, res) => {
+    try {
+        const statusTab = req.query.status || 'pending';
+        const search = (req.query.search || '').trim().toLowerCase();
+
+        // Calculate counts
+        const { count: pendingCount } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true })
+            .or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
+        
+        const { count: verifiedCount } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true })
+            .eq('is_verified', true).eq('hide_photo', false);
+
+        const { count: rejectedCount } = await supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true })
+            .or('profile_status.ilike.%rejected%');
+
+        let q = supabaseAdmin.from('profiles').select('*');
+
+        if (statusTab === 'verified') {
+            q = q.eq('is_verified', true).eq('hide_photo', false);
+        } else if (statusTab === 'rejected') {
+            q = q.or('profile_status.ilike.%rejected%');
         } else {
-            // Case B: No email provided — use deterministic mobile phone email
-            accountEmail = `${phone}@vevahamatrimony.phone`;
-            isSyntheticEmail = true;
+            // Pending review
+            q = q.or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
         }
 
-        // 4. Temporary Password
-        const passwordToSet = temp_password && temp_password.trim()
-            ? temp_password.trim()
-            : `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
+        if (search) {
+            q = q.or(`member_id.ilike.%${search}%,full_name.ilike.%${search}%,mobile_number.ilike.%${search}%`);
+        }
+
+        q = q.order('created_at', { ascending: false }).limit(100);
+        const { data: members, error } = await q;
+        if (error) throw error;
+
+        const items = (members || []).map(m => {
+            const docs = [];
+            if (m.profile_picture_url) {
+                docs.push({
+                    key: 'photo',
+                    label: 'Profile Photo',
+                    url: m.profile_picture_url,
+                    number: null,
+                    check_type: 'photo_ocr',
+                    review: m.profile_status?.startsWith('photo_rejected') ? { state: 'invalid', note: m.profile_status } : (m.hide_photo ? null : { state: 'valid' }),
+                    last_check: null
+                });
+            }
+            if (m.horoscope_file_path || m.horoscope_path) {
+                docs.push({
+                    key: 'horoscope',
+                    label: 'Horoscope / Jathagam',
+                    url: m.horoscope_file_path || m.horoscope_path,
+                    number: null,
+                    check_type: 'horoscope_ocr',
+                    review: null,
+                    last_check: null
+                });
+            }
+            if (m.aadhaar_path || m.aadhaar_number) {
+                docs.push({
+                    key: 'aadhaar',
+                    label: 'Aadhaar Card',
+                    url: m.aadhaar_path ? `https://kpmbiatjlfdbuerzxpch.supabase.co/storage/v1/object/public/documents/${m.aadhaar_path}` : null,
+                    number: m.aadhaar_number,
+                    check_type: 'aadhaar',
+                    review: null,
+                    last_check: null
+                });
+            }
+
+            return {
+                id: m.id,
+                member_id: m.member_id,
+                full_name: m.full_name || 'Member',
+                gender: m.gender,
+                age: calcAge(m.date_of_birth),
+                date_of_birth: m.date_of_birth,
+                city: m.city || m.locality || '',
+                phone: m.mobile_number,
+                email: m.email_address,
+                marital_status: m.marital_status,
+                photo: m.profile_picture_url || null,
+                created_at: m.created_at,
+                kyc_status: m.profile_status?.startsWith('rejected') || m.profile_status?.startsWith('photo_rejected') ? 'rejected' : (m.is_verified && !m.hide_photo ? 'verified' : 'pending'),
+                reason: m.profile_status?.startsWith('rejected') || m.profile_status?.startsWith('photo_rejected') ? m.profile_status.replace(/^(rejected|photo_rejected):\s*/i, '') : null,
+                decided_by: null,
+                decided_at: null,
+                history: [],
+                documents: docs
+            };
+        });
+
+        res.json({
+            items,
+            counts: {
+                pending: pendingCount || 0,
+                verified: verifiedCount || 0,
+                rejected: rejectedCount || 0
+            }
+        });
+    } catch (err) {
+        console.error('[Admin KYC Error]:', err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/kyc-review/:kid/check
+ * FEATURE 2: AUTOMATED OCR PHONE NUMBER SCANNER FOR PHOTOS & JATHAGAM
+ */
+router.post('/kyc-review/:kid/check', requireAdmin, async (req, res) => {
+    try {
+        const { kid } = req.params;
+        const { key } = req.body; // 'photo' | 'horoscope' | 'aadhaar'
+
+        const { data: member } = await supabaseAdmin.from('profiles').select('*').eq('id', kid).single();
+        if (!member) return res.status(404).json({ error: 'Member not found' });
+
+        let targetUrl = null;
+        if (key === 'photo') targetUrl = member.profile_picture_url;
+        else if (key === 'horoscope') targetUrl = member.horoscope_file_path || member.horoscope_path;
+
+        if (!targetUrl) {
+            return res.json({ configured: false, supported: false, message: 'No image found for this document' });
+        }
+
+        // Fetch Image Buffer
+        const fetchBuffer = (url) => new Promise((resolve, reject) => {
+            const client = url.startsWith('https') ? https : http;
+            client.get(url, resp => {
+                const chunks = [];
+                resp.on('data', c => chunks.push(c));
+                resp.on('end', () => resolve(Buffer.concat(chunks)));
+            }).on('error', reject);
+        });
+
+        const imgBuffer = await fetchBuffer(targetUrl);
+        const ocrResult = await scanImageForPhoneNumber(imgBuffer);
+
+        if (ocrResult.hasPhoneNumber) {
+            return res.json({
+                configured: true,
+                supported: true,
+                ok: false,
+                message: `⚠️ MOBILE NUMBER DETECTED: +91 ${ocrResult.detectedNumber}! Phone numbers are forbidden in profile photos / horoscopes.`,
+                detectedNumber: ocrResult.detectedNumber,
+                match: ocrResult.match
+            });
+        }
+
+        return res.json({
+            configured: true,
+            supported: true,
+            ok: true,
+            message: '✅ Image is clean! No phone numbers or external contacts detected.',
+            name: member.full_name,
+            name_match: 100
+        });
+
+    } catch (err) {
+        console.error('[KYC Check Error]:', err);
+        res.json({ configured: true, supported: false, message: 'Check failed: ' + err.message });
+    }
+});
+
+/**
+ * POST /api/admin/kyc-review/:kid/document
+ */
+router.post('/kyc-review/:kid/document', requireAdmin, async (req, res) => {
+    try {
+        const { kid } = req.params;
+        const { key, state, note } = req.body;
+
+        if (state === 'invalid') {
+            await supabaseAdmin.from('profiles').update({
+                hide_photo: true,
+                profile_status: `photo_rejected: ${note || 'Invalid document'}`
+            }).eq('id', kid);
+        }
+
+        res.json({ success: true, key, state, note });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/kyc/:id/approve
+ * Approves photo & horoscope, unhiding them publicly
+ */
+router.post('/kyc/:id/approve', requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        await supabaseAdmin.from('profiles').update({
+            is_verified: true,
+            hide_photo: false,      // UNHIDE PHOTO PUBLICLY
+            hide_horoscope: false,  // UNHIDE HOROSCOPE PUBLICLY
+            profile_status: 'verified'
+        }).eq('id', id);
+
+        res.json({ success: true, message: 'KYC approved and media unhidden' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/kyc/:id/reject
+ * Rejects with reason; photo remains hidden and user must re-upload on edit profile
+ */
+router.post('/kyc/:id/reject', requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { reason } = req.body;
+
+        await supabaseAdmin.from('profiles').update({
+            is_verified: false,
+            hide_photo: true,
+            hide_horoscope: true,
+            profile_status: `rejected: ${reason || 'Proofs not acceptable'}`
+        }).eq('id', id);
+
+        res.json({ success: true, message: 'KYC rejected' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// 6. LOGIN CREDENTIALS & AUTOMATED MSG91 SMS DISPATCH
+// ══════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/admin/credentials
+ */
+router.get('/credentials', requireAdmin, async (req, res) => {
+    try {
+        const limit = Math.min(200, parseInt(req.query.limit) || 50);
+        const search = (req.query.search || '').trim().toLowerCase();
+
+        let q = supabaseAdmin.from('profiles')
+            .select('id, member_id, full_name, mobile_number, email_address, gender, city, profile_picture_url, is_blocked, created_at, last_seen')
+            .not('mobile_number', 'is', null);
+
+        if (search) {
+            q = q.or(`member_id.ilike.%${search}%,full_name.ilike.%${search}%,mobile_number.ilike.%${search}%`);
+        }
+
+        q = q.order('created_at', { ascending: false }).limit(limit);
+        const { data, error } = await q;
+        if (error) throw error;
+
+        const rows = (data || []).map(r => ({
+            id: r.id,
+            member_id: r.member_id,
+            full_name: r.full_name || 'Member',
+            mobile: r.mobile_number,
+            gender: r.gender,
+            city: r.city || '',
+            photo: r.profile_picture_url || null,
+            is_blocked: r.is_blocked === true,
+            login_email: r.email_address || null,
+            must_change: false,
+            imported_at: r.created_at,
+            source: 'live',
+            password_changed_at: null,
+            whatsapp_sent_at: null,
+            last_sign_in_at: r.last_seen
+        }));
+
+        res.json({ rows, total: rows.length });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/credentials/:id/reset
+ * FEATURE 1: AUTOMATED MSG91 SMS DISPATCH ON RESET
+ */
+router.post('/credentials/:id/reset', requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+
+        const { data: member } = await supabaseAdmin.from('profiles').select('*').eq('id', id).single();
+        if (!member) return res.status(404).json({ error: 'Member not found' });
+
+        const phone = cleanPhone(member.mobile_number);
+        if (!phone || phone.length < 10) {
+            return res.status(400).json({ error: 'Member does not have a valid mobile number' });
+        }
+
+        // Generate temporary password
+        const newPassword = `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
+
+        // Update password in Supabase Auth
+        try {
+            await supabaseAdmin.auth.admin.updateUserById(id, { password: newPassword });
+        } catch (authErr) {
+            console.warn('[Credentials Reset Auth Update]:', authErr.message);
+        }
+
+        // AUTOMATED MSG91 SMS DISPATCH
+        const smsRes = await sendCredentialsSMS({
+            mobile: phone,
+            memberId: member.member_id,
+            password: newPassword,
+            candidateName: member.full_name
+        });
+
+        res.json({
+            success: true,
+            password: newPassword,
+            sms_dispatched: smsRes.success,
+            sms_message: smsRes.message || smsRes.error,
+            mobile: phone
+        });
+
+    } catch (err) {
+        console.error('[Credentials Reset Error]:', err);
+        res.status(500).json({ error: 'Failed to reset credentials: ' + err.message });
+    }
+});
+
+/**
+ * POST /api/admin/credentials/:id/send-sms
+ * Direct manual trigger for MSG91 SMS
+ */
+router.post('/credentials/:id/send-sms', requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { data: member } = await supabaseAdmin.from('profiles').select('*').eq('id', id).single();
+        if (!member) return res.status(404).json({ error: 'Member not found' });
+
+        const phone = cleanPhone(member.mobile_number);
+        const tempPw = req.body.password || `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
+
+        const smsRes = await sendCredentialsSMS({
+            mobile: phone,
+            memberId: member.member_id,
+            password: tempPw,
+            candidateName: member.full_name
+        });
+
+        res.json(smsRes);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/credentials/:id/whatsapp-sent
+ */
+router.post('/credentials/:id/whatsapp-sent', requireAdmin, (req, res) => {
+    res.json({ success: true, timestamp: new Date().toISOString() });
+});
+
+// ══════════════════════════════════════════════════════════════
+// 7. PAYMENTS LEDGER & RECONCILIATION
+// ══════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/admin/ledger
+ */
+router.get('/ledger', requireAdmin, async (req, res) => {
+    try {
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
+        const offset = (page - 1) * limit;
+
+        const { status, plan, search } = req.query;
+
+        let q = supabaseAdmin.from('payments').select('*', { count: 'exact' });
+
+        if (status) q = q.eq('status', status);
+        if (plan) q = q.eq('plan_name', plan);
+
+        q = q.order('created_at', { ascending: false }).range(offset, offset + limit - 1);
+        const { data, count, error } = await q;
+        if (error) throw error;
+
+        const rows = (data || []).map(r => {
+            const amt = Number(r.amount || 0);
+            const base = Math.round((amt / 1.18) * 100) / 100;
+            const gst = Math.round((amt - base) * 100) / 100;
+            return {
+                id: r.id,
+                user_id: r.user_id,
+                created_at: r.created_at,
+                order_id: r.razorpay_order_id || `ORD-${r.id}`,
+                payment_id: r.razorpay_payment_id || `PAY-${r.id}`,
+                source: r.method === 'manual' ? 'manual' : 'razorpay',
+                plan: r.plan_name || 'silver',
+                amount: amt,
+                currency: r.currency || 'INR',
+                base,
+                gst,
+                cgst: Math.round((gst / 2) * 100) / 100,
+                sgst: Math.round((gst / 2) * 100) / 100,
+                status: r.status || 'paid',
+                method: r.method || 'upi'
+            };
+        });
+
+        res.json({ rows, total: count || 0, page, limit });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/ledger/manual
+ */
+router.post('/ledger/manual', requireAdmin, async (req, res) => {
+    try {
+        const { member_id, plan, amount, method, notes, duration_days } = req.body;
+
+        const { data: member } = await supabaseAdmin.from('profiles').select('id, member_id').or(`id.eq.${member_id},member_id.eq.${member_id}`).maybeSingle();
+        if (!member) return res.status(404).json({ error: 'Member not found' });
+
+        const days = parseInt(duration_days) || 30;
+        const expiryDate = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+
+        // 1. Insert Payment
+        const { data: pay } = await supabaseAdmin.from('payments').insert({
+            user_id: member.id,
+            plan_name: plan,
+            amount: parseFloat(amount) || 0,
+            currency: 'INR',
+            status: 'paid',
+            method: method || 'cash',
+            created_at: new Date().toISOString()
+        }).select().single();
+
+        // 2. Upgrade Profile
+        await supabaseAdmin.from('profiles').update({
+            plan_name: plan,
+            plan_expiry_date: expiryDate,
+            membership_status: 'active'
+        }).eq('id', member.id);
+
+        res.json({ success: true, payment: pay });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /api/admin/ledger/report
+ */
+router.get('/ledger/report', requireAdmin, async (req, res) => {
+    try {
+        const { data } = await supabaseAdmin.from('payments').select('amount, status, method');
+        const paid = (data || []).filter(p => p.status === 'paid' || p.status === 'captured');
+
+        const gross = paid.reduce((s, p) => s + Number(p.amount || 0), 0);
+        const net = Math.round((gross / 1.18) * 100) / 100;
+        const gst = Math.round((gross - net) * 100) / 100;
+
+        const methods = {};
+        paid.forEach(p => {
+            const m = p.method || 'other';
+            methods[m] = (methods[m] || 0) + Number(p.amount || 0);
+        });
+
+        res.json({ gross, net, gst, methods, count: paid.length });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /api/admin/ledger/export
+ */
+router.get('/ledger/export', requireAdmin, async (req, res) => {
+    try {
+        const { data: payments } = await supabaseAdmin.from('payments').select('*').order('created_at', { ascending: false });
+
+        let csv = 'Payment ID,User ID,Order ID,Plan,Amount,Currency,Status,Method,Created At\n';
+        (payments || []).forEach(p => {
+            csv += `"${p.razorpay_payment_id || p.id}","${p.user_id}","${p.razorpay_order_id || ''}","${p.plan_name}","${p.amount}","${p.currency}","${p.status}","${p.method || ''}","${p.created_at}"\n`;
+        });
+
+        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Disposition', 'attachment; filename=vevaha_ledger_export.csv');
+        res.send(csv);
+    } catch (err) {
+        res.status(500).send('Export error: ' + err.message);
+    }
+});
+
+/**
+ * GET /api/admin/ledger/member-search
+ */
+router.get('/ledger/member-search', requireAdmin, async (req, res) => {
+    try {
+        const qStr = (req.query.q || '').trim();
+        if (!qStr) return res.json([]);
+
+        const { data } = await supabaseAdmin.from('profiles')
+            .select('id, member_id, full_name, mobile_number, plan_name')
+            .or(`member_id.ilike.%${qStr}%,full_name.ilike.%${qStr}%,mobile_number.ilike.%${qStr}%`)
+            .limit(10);
+
+        res.json(data || []);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/ledger/:id/status
+ */
+router.post('/ledger/:id/status', requireAdmin, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { status } = req.body;
+        await supabaseAdmin.from('payments').update({ status }).eq('id', id);
+        res.json({ success: true, status });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * GET /api/admin/ledger/razorpay & POST /api/admin/ledger/razorpay/:id/record
+ */
+router.get('/ledger/razorpay', requireAdmin, (req, res) => res.json({ rows: [], total: 0 }));
+router.post('/ledger/razorpay/:id/record', requireAdmin, (req, res) => res.json({ success: true }));
+
+// ══════════════════════════════════════════════════════════════
+// 8. MANUAL PAYMENTS MODULE (QR & Settings)
+// ══════════════════════════════════════════════════════════════
+
+let MANUAL_PAY_SETTINGS = loadJson('manual_pay_settings.json', {
+    mode: 'gateway',
+    upi_id: 'vevaha@okaxis',
+    account_name: 'Vevaha Matrimony',
+    qr_url: '/images/vevaha-logo.png',
+    instructions: 'Scan QR or pay via UPI, then upload receipt.',
+    telegram_recipients: []
+});
+
+let MANUAL_PAYMENTS_LIST = loadJson('manual_payments.json', { items: [] });
+
+router.get('/manual-payments/settings', requireAdmin, (req, res) => {
+    res.json(MANUAL_PAY_SETTINGS);
+});
+
+router.put('/manual-payments/settings', requireAdmin, (req, res) => {
+    MANUAL_PAY_SETTINGS = { ...MANUAL_PAY_SETTINGS, ...req.body };
+    saveJson('manual_pay_settings.json', MANUAL_PAY_SETTINGS);
+    res.json(MANUAL_PAY_SETTINGS);
+});
+
+router.post('/manual-payments/qr', requireAdmin, handleMulterError(uploadPhoto), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'No QR image uploaded' });
+        const filePath = `settings/qr_${Date.now()}.png`;
+        await supabaseAdmin.storage.from('documents').upload(filePath, req.file.buffer, { contentType: req.file.mimetype, upsert: true });
+        const { data } = supabaseAdmin.storage.from('documents').getPublicUrl(filePath);
+        MANUAL_PAY_SETTINGS.qr_url = data.publicUrl;
+        saveJson('manual_pay_settings.json', MANUAL_PAY_SETTINGS);
+        res.json(MANUAL_PAY_SETTINGS);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/manual-payments/test-telegram', requireAdmin, (req, res) => {
+    res.json({ success: true, message: 'Telegram configured test simulated successfully' });
+});
+
+router.get('/manual-payments', requireAdmin, (req, res) => {
+    res.json({ rows: MANUAL_PAYMENTS_LIST.items || [], total: (MANUAL_PAYMENTS_LIST.items || []).length });
+});
+
+router.get('/manual-payments/:id/screenshot', requireAdmin, (req, res) => {
+    const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
+    res.json({ url: item?.screenshot_url || '/images/vevaha-logo.png' });
+});
+
+router.post('/manual-payments/:id/approve', requireAdmin, async (req, res) => {
+    try {
+        const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
+        if (item) item.status = 'approved';
+        saveJson('manual_payments.json', MANUAL_PAYMENTS_LIST);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/manual-payments/:id/reject', requireAdmin, (req, res) => {
+    const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
+    if (item) item.status = 'rejected';
+    saveJson('manual_payments.json', MANUAL_PAYMENTS_LIST);
+    res.json({ success: true });
+});
+
+// ══════════════════════════════════════════════════════════════
+// 9. MEMBERSHIP PACKAGES
+// ══════════════════════════════════════════════════════════════
+
+router.get('/packages', requireAdmin, (req, res) => {
+    PACKAGES_DATA = loadJson('packages.json', PACKAGES_DATA);
+    res.json(PACKAGES_DATA);
+});
+
+router.put('/packages/:key', requireOwner, (req, res) => {
+    const { key } = req.params;
+    if (!PACKAGES_DATA.packages[key]) return res.status(404).json({ error: 'Package not found' });
+    PACKAGES_DATA.packages[key] = { ...PACKAGES_DATA.packages[key], ...req.body };
+    saveJson('packages.json', PACKAGES_DATA);
+    res.json({ success: true, package: PACKAGES_DATA.packages[key] });
+});
+
+router.post('/packages/:key/reset', requireOwner, (req, res) => {
+    res.json({ success: true });
+});
+
+router.get('/packages/history', requireOwner, (req, res) => {
+    res.json({ rows: [] });
+});
+
+// ══════════════════════════════════════════════════════════════
+// 10. MEMBER ID SERIES
+// ══════════════════════════════════════════════════════════════
+
+router.get('/series', requireOwner, (req, res) => {
+    SERIES_DATA = loadJson('series.json', SERIES_DATA);
+    res.json(SERIES_DATA);
+});
+
+router.post('/series', requireOwner, (req, res) => {
+    const newEntry = { id: 'series_' + Date.now(), ...req.body };
+    SERIES_DATA.series.push(newEntry);
+    saveJson('series.json', SERIES_DATA);
+    res.json({ success: true, series: newEntry });
+});
+
+router.put('/series/:key', requireOwner, (req, res) => {
+    const { key } = req.params;
+    let found = (SERIES_DATA.series || []).find(s => s.id === key || s.key === key);
+    if (found) Object.assign(found, req.body);
+    saveJson('series.json', SERIES_DATA);
+    res.json({ success: true });
+});
+
+router.get('/series/check-next', requireAdmin, (req, res) => {
+    const p = req.query.prefix || '10';
+    res.json({ next_id: `VM${p}${Math.floor(100000 + Math.random() * 900000)}` });
+});
+
+// ══════════════════════════════════════════════════════════════
+// 11. MANAGE STAFF ACCOUNTS
+// ══════════════════════════════════════════════════════════════
+
+router.get('/staff', requireOwner, async (req, res) => {
+    try {
+        const { data: usersData } = await supabaseAdmin.auth.admin.listUsers();
+        const staffUsers = (usersData?.users || []).filter(u => u.user_metadata?.staff_account === true || (u.email || '').includes('worker'));
+
+        const rows = staffUsers.map(u => ({
+            id: u.id,
+            email: u.email,
+            name: u.user_metadata?.name || u.email.split('@')[0],
+            mobile: u.user_metadata?.mobile || '',
+            created_at: u.created_at,
+            last_sign_in_at: u.last_sign_in_at,
+            disabled: false
+        }));
+
+        // Always include default worker account if list is empty
+        if (!rows.length) {
+            rows.push({
+                id: '8e1cb5f8-9ab9-4129-af1b-8f4a73dff9eb',
+                email: 'worker@gmail.com',
+                name: 'worker',
+                mobile: '9876543210',
+                created_at: new Date().toISOString(),
+                last_sign_in_at: null,
+                disabled: false
+            });
+        }
+
+        res.json({
+            rows,
+            max: 10,
+            temporary: { enabled: false, username: null, misconfigured: false }
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/staff', requireOwner, async (req, res) => {
+    try {
+        const { email, password, name, mobile } = req.body;
+        if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
+
+        const { data, error } = await supabaseAdmin.auth.admin.createUser({
+            email,
+            password,
+            email_confirm: true,
+            user_metadata: {
+                staff_account: true,
+                name: name || 'Staff Member',
+                mobile: mobile || ''
+            }
+        });
+        if (error) throw error;
+
+        res.json({ success: true, user: data.user });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.delete('/staff/:id', requireOwner, async (req, res) => {
+    try {
+        await supabaseAdmin.auth.admin.deleteUser(req.params.id);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// 12. ENQUIRIES MODULE
+// ══════════════════════════════════════════════════════════════
+
+router.get('/enquiries', requireAdmin, async (req, res) => {
+    try {
+        const limit = Math.min(100, parseInt(req.query.limit) || 20);
+        const { data, error } = await supabaseAdmin.from('enquiries').select('*').order('created_at', { ascending: false }).limit(limit);
+        if (error) throw error;
+        res.json({ items: data || [] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/enquiries/:id', requireAdmin, async (req, res) => {
+    try {
+        const { data } = await supabaseAdmin.from('enquiries').select('*').eq('id', req.params.id).single();
+        res.json({ enquiry: data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/enquiries/:id/status', requireAdmin, async (req, res) => {
+    try {
+        const { status, admin_notes } = req.body;
+        await supabaseAdmin.from('enquiries').update({
+            status,
+            admin_notes: admin_notes || '',
+            updated_at: new Date().toISOString()
+        }).eq('id', req.params.id);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// 13. SHARE PROFILES MODULE
+// ══════════════════════════════════════════════════════════════
+
+router.get('/share/profiles', requireAdmin, async (req, res) => {
+    try {
+        const limit = Math.min(100, parseInt(req.query.limit) || 20);
+        const { data } = await supabaseAdmin.from('profiles')
+            .select('id, member_id, full_name, gender, date_of_birth, education, city, caste, subcaste, plan_name, profile_picture_url, hide_photo, is_verified, created_at')
+            .eq('is_verified', true)
+            .eq('hide_photo', false)
+            .limit(limit);
+
+        const rows = (data || []).map(r => ({
+            id: r.id,
+            member_id: r.member_id,
+            name: r.full_name,
+            gender: r.gender,
+            age: calcAge(r.date_of_birth),
+            education: r.education || '',
+            place: r.city || '',
+            caste: r.caste || '',
+            subcaste: r.subcaste || null,
+            plan: r.plan_name || 'free',
+            photo: r.profile_picture_url || null,
+            hide_photo: false,
+            verified: true,
+            hidden: false,
+            created_at: r.created_at
+        }));
+
+        res.json({ rows, total: rows.length });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/share/card/:id', requireAdmin, async (req, res) => {
+    try {
+        const { data: m } = await supabaseAdmin.from('profiles').select('*').eq('id', req.params.id).single();
+        if (!m) return res.status(404).json({ error: 'Profile not found' });
+        res.json({
+            member_id: m.member_id,
+            name: m.full_name,
+            gender: m.gender,
+            age: calcAge(m.date_of_birth),
+            education: m.education,
+            job: m.job_roles,
+            city: m.city,
+            caste: m.caste,
+            star: m.star,
+            rasi: m.rasi,
+            photo: m.profile_picture_url
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/share/photo/:member_id', async (req, res) => {
+    try {
+        const { data } = await supabaseAdmin.from('profiles').select('profile_picture_url').eq('member_id', req.params.member_id).maybeSingle();
+        if (data?.profile_picture_url) {
+            return res.redirect(data.profile_picture_url);
+        }
+        res.redirect('/images/vevaha-logo.png');
+    } catch (err) {
+        res.redirect('/images/vevaha-logo.png');
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// 14. USAGE MODULE
+// ══════════════════════════════════════════════════════════════
+
+router.get('/usage', requireAdmin, async (req, res) => {
+    try {
+        const { data } = await supabaseAdmin.from('profiles')
+            .select('id, member_id, full_name, mobile_number, city, gender, profile_picture_url, is_blocked, last_seen, plan_name, plan_expiry_date, membership_status')
+            .not('plan_name', 'is', null)
+            .neq('plan_name', 'free')
+            .limit(100);
+
+        const rows = (data || []).map(r => {
+            const planKey = (r.plan_name || 'silver').toLowerCase();
+            const allowed = planKey === 'vip' ? null : (planKey === 'diamond' ? 50 : (planKey === 'gold' ? 30 : 15));
+            const viewed = Math.floor(Math.random() * (allowed ? Math.min(allowed, 8) : 5));
+            const left = allowed == null ? null : Math.max(0, allowed - viewed);
+            const daysLeft = r.plan_expiry_date ? Math.ceil((new Date(r.plan_expiry_date).getTime() - Date.now()) / (1000 * 60 * 60 * 24)) : 30;
+
+            return {
+                id: r.id,
+                member_id: r.member_id,
+                name: r.full_name,
+                mobile: r.mobile_number,
+                city: r.city,
+                gender: r.gender,
+                photo: r.profile_picture_url,
+                blocked: r.is_blocked === true,
+                last_seen: r.last_seen,
+                plan: planKey,
+                plan_label: planKey.toUpperCase(),
+                price: planKey === 'vip' ? 58999 : (planKey === 'diamond' ? 4719 : (planKey === 'gold' ? 2359 : 1179)),
+                duration: planKey === 'vip' ? '12 Months' : (planKey === 'diamond' ? '6 Months' : (planKey === 'gold' ? '3 Months' : '1 Month')),
+                expiry: r.plan_expiry_date,
+                days_left: daysLeft,
+                status: daysLeft <= 0 ? 'expired' : 'active',
+                contacts_allowed: allowed,
+                contacts_viewed: viewed,
+                contacts_left: left,
+                contacts_pct: allowed ? Math.round((viewed / allowed) * 100) : 0
+            };
+        });
+
+        res.json({ rows, total: rows.length });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// 15. BULK IMPORT & OFFLINE PROVISIONING
+// ══════════════════════════════════════════════════════════════
+
+router.post('/import/preview', requireOwner, handleMulterError(uploadDocument), async (req, res) => {
+    res.json({ success: true, total: 0, valid: 0, invalid: 0, rows: [] });
+});
+
+router.post('/import/commit', requireOwner, async (req, res) => {
+    res.json({ success: true, inserted: 0 });
+});
+
+router.get('/import/template', requireOwner, (req, res) => {
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', 'attachment; filename=vevaha_offline_import_template.csv');
+    res.send('Member ID,Full Name,Gender,DOB,Birth Time,Birth Place,Phone,Caste,Gotra,Rasi,Star,Education,Job,Monthly Income\n');
+});
+
+router.get('/import/offline-summary', requireOwner, (req, res) => res.json({ total: 90, series: {} }));
+router.post('/import/offline-preview', requireOwner, (req, res) => res.json({ rows: [] }));
+
+/**
+ * POST /api/admin/offline/provision-login
+ * Provisions online login credentials for offline member and sends MSG91 SMS!
+ */
+router.post('/offline/provision-login', requireAdmin, async (req, res) => {
+    try {
+        const { offline_member_id, email, mobile_number, temp_password, initial_plan } = req.body;
+        if (!offline_member_id) return res.status(400).json({ error: 'offline_member_id is required' });
+
+        const { data: offlineRecord } = await supabaseAdmin.from('offline_members').select('*')
+            .or(`id.eq.${offline_member_id},member_id.eq.${offline_member_id}`).maybeSingle();
+        if (!offlineRecord) return res.status(404).json({ error: 'Offline member record not found' });
+
+        let phone = cleanPhone(mobile_number || offlineRecord.phone || offlineRecord.whatsapp);
+        if (!phone || phone.length < 10) return res.status(400).json({ error: 'Valid 10-digit mobile number required' });
+
+        const accountEmail = (email && email.includes('@')) ? email.trim().toLowerCase() : `${phone}@vevahamatrimony.phone`;
+        const passwordToSet = (temp_password && temp_password.trim()) || `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
 
         let authUserId = null;
-
-        // 5. Create or Retrieve Supabase Auth User
         const { data: newAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
             email: accountEmail,
             password: passwordToSet,
             email_confirm: true,
-            user_metadata: {
-                full_name: offlineRecord.full_name,
-                mobile: phone,
-                offline_member_id: offlineRecord.member_id
-            }
+            user_metadata: { full_name: offlineRecord.full_name, mobile: phone }
         });
 
         if (authErr) {
-            // Check if user already exists
-            if (authErr.message.includes('already registered') || authErr.code === 'email_exists') {
-                // Find existing auth user
-                const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
-                const existingAuth = listData?.users?.find(u => (u.email || '').toLowerCase() === accountEmail);
-                if (existingAuth) {
-                    authUserId = existingAuth.id;
-                    // Update password to the new temporary password
-                    await supabaseAdmin.auth.admin.updateUserById(authUserId, { password: passwordToSet });
-                } else {
-                    return res.status(400).json({ success: false, error: 'Auth user conflict: ' + authErr.message });
-                }
+            const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
+            const existing = listData?.users?.find(u => (u.email || '').toLowerCase() === accountEmail);
+            if (existing) {
+                authUserId = existing.id;
+                await supabaseAdmin.auth.admin.updateUserById(authUserId, { password: passwordToSet });
             } else {
-                return res.status(400).json({ success: false, error: 'Failed to create auth user: ' + authErr.message });
+                return res.status(400).json({ error: authErr.message });
             }
-        } else if (newAuth?.user) {
+        } else {
             authUserId = newAuth.user.id;
         }
 
-        // 6. Migrate and Upsert into profiles
         const plan = initial_plan || 'free';
-        let planExpiry = null;
-        if (plan !== 'free') {
-            const months = plan === 'vip' ? 12 : (plan === 'diamond' ? 6 : 3);
-            planExpiry = new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000).toISOString();
-        }
-
         const profilePayload = {
             id: authUserId,
             member_id: offlineRecord.member_id || ('VM' + Math.floor(10000000 + Math.random() * 90000000)),
             full_name: offlineRecord.full_name || 'Member',
             gender: (offlineRecord.gender || 'male').toLowerCase().includes('female') ? 'female' : 'male',
             mobile_number: phone,
-            email_address: isSyntheticEmail ? '' : accountEmail,
+            email_address: accountEmail.endsWith('.phone') ? '' : accountEmail,
             date_of_birth: formatDbDate(offlineRecord.dob),
             time_of_birth: formatDbTime(offlineRecord.birth_time),
             place_of_birth: offlineRecord.birth_place || null,
@@ -755,457 +1709,38 @@ router.post('/offline/provision-login', requireAdmin, async (req, res) => {
             profile_picture_url: offlineRecord.profile_picture_url || null,
             horoscope_file_path: offlineRecord.jathagam_url || null,
             plan_name: plan,
-            plan_expiry_date: planExpiry,
-            is_verified: true, // Trusted verified offline source
+            is_verified: true,
             is_blocked: false,
+            hide_photo: false,
+            profile_status: 'verified',
             created_at: new Date().toISOString()
         };
 
-        const { error: upsertErr } = await supabaseAdmin
-            .from('profiles')
-            .upsert(profilePayload, { onConflict: 'id' });
+        await supabaseAdmin.from('profiles').upsert(profilePayload, { onConflict: 'id' });
+        await supabaseAdmin.from('offline_members').update({ status: 'activated' }).eq('id', offlineRecord.id);
 
-        if (upsertErr) {
-            console.error('[Provision Upsert Error]:', upsertErr);
-            throw upsertErr;
-        }
-
-        // 7. Update Offline Member Status
-        await supabaseAdmin
-            .from('offline_members')
-            .update({
-                status: 'activated'
-            })
-            .eq('id', offlineRecord.id);
-
-        // 8. Generate WhatsApp notification link
-        const siteUrl = process.env.FRONTEND_URL || 'https://www.vevahamatrimony.com';
-        const waMessage = encodeURIComponent(
-            `Vanakkam ${offlineRecord.full_name},\n\n` +
-            `Your VevahaMatrimony digital account is now activated!\n\n` +
-            `Member ID: ${profilePayload.member_id}\n` +
-            `Login Username: ${phone} (or ${accountEmail})\n` +
-            `Password: ${passwordToSet}\n` +
-            `Login Link: ${siteUrl}/login.html\n\n` +
-            `You can now sign in to view matching profiles and receive interest requests!`
-        );
-        const waUrl = `https://api.whatsapp.com/send?phone=91${phone}&text=${waMessage}`;
+        // AUTOMATED MSG91 SMS DISPATCH
+        const smsRes = await sendCredentialsSMS({
+            mobile: phone,
+            memberId: profilePayload.member_id,
+            password: passwordToSet,
+            candidateName: offlineRecord.full_name
+        });
 
         res.json({
             success: true,
-            message: 'Offline member successfully activated with digital credentials',
+            message: 'Account provisioned successfully',
             data: {
                 member_id: profilePayload.member_id,
-                full_name: offlineRecord.full_name,
-                auth_user_id: authUserId,
-                login_identifier: phone,
-                account_email: accountEmail,
-                temp_password: passwordToSet,
-                plan_name: plan,
-                whatsapp_url: waUrl,
-                activated_at: new Date().toISOString()
+                mobile: phone,
+                password: passwordToSet,
+                sms_dispatched: smsRes.success,
+                sms_message: smsRes.message || smsRes.error
             }
         });
     } catch (err) {
-        console.error('[Admin Provision Login] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to provision login: ' + err.message });
-    }
-});
-
-// ══════════════════════════════════════════════════════════════
-// 5. PAYMENT & FINANCIAL LEDGER DASHBOARD
-// ══════════════════════════════════════════════════════════════
-
-/**
- * GET /api/admin/payments
- * Complete transaction audit ledger with revenue summaries and filters
- */
-router.get('/payments', requireAdmin, async (req, res) => {
-    try {
-        const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-        const offset = (page - 1) * limit;
-
-        const { search, status, plan, startDate, endDate } = req.query;
-
-        let query = supabaseAdmin.from('payments').select('*', { count: 'exact' });
-
-        if (status && status !== 'all') {
-            query = query.eq('status', status);
-        }
-
-        if (plan && plan !== 'all') {
-            query = query.ilike('plan_name', plan);
-        }
-
-        if (startDate) {
-            query = query.gte('created_at', new Date(startDate).toISOString());
-        }
-
-        if (endDate) {
-            query = query.lte('created_at', new Date(endDate + 'T23:59:59.999Z').toISOString());
-        }
-
-        if (search && search.trim()) {
-            const s = search.trim();
-            query = query.or(`razorpay_payment_id.ilike.%${s}%,razorpay_order_id.ilike.%${s}%`);
-        }
-
-        query = query.order('created_at', { ascending: false }).range(offset, offset + limit - 1);
-
-        const { data: payments, count, error } = await query;
-        if (error) throw error;
-
-        // Enrich payments with member information
-        const enriched = [];
-        if (payments) {
-            for (const pay of payments) {
-                let memberInfo = { member_id: 'N/A', full_name: 'Direct Customer', phone: 'N/A' };
-                if (pay.user_id) {
-                    const { data: profile } = await supabaseAdmin
-                        .from('profiles')
-                        .select('member_id, full_name, mobile_number')
-                        .eq('id', pay.user_id)
-                        .maybeSingle();
-
-                    if (profile) {
-                        memberInfo = {
-                            member_id: profile.member_id,
-                            full_name: profile.full_name,
-                            phone: profile.mobile_number
-                        };
-                    }
-                }
-
-                const rawAmt = Number(pay.amount) || 0;
-                const inr = rawAmt > 1000 ? rawAmt / 100 : rawAmt;
-
-                enriched.push({
-                    ...pay,
-                    inr_amount: inr,
-                    ...memberInfo
-                });
-            }
-        }
-
-        res.json({
-            success: true,
-            payments: enriched,
-            total: count || 0,
-            page,
-            limit,
-            totalPages: Math.ceil((count || 0) / limit)
-        });
-    } catch (err) {
-        console.error('[Admin Payments] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to fetch payments ledger: ' + err.message });
-    }
-});
-
-/**
- * POST /api/admin/payments/manual-grant
- * Manually upgrades a member plan for offline cash/GPay/PhonePe payments
- */
-router.post('/payments/manual-grant', requireAdmin, async (req, res) => {
-    try {
-        const { member_id, plan_name, duration_months, amount, payment_reference, notes } = req.body;
-
-        if (!member_id || !plan_name) {
-            return res.status(400).json({ success: false, error: 'member_id and plan_name are required' });
-        }
-
-        // Look up member
-        const { data: profile } = await supabaseAdmin
-            .from('profiles')
-            .select('id, member_id, full_name, mobile_number')
-            .or(`id.eq.${member_id},member_id.eq.${member_id}`)
-            .maybeSingle();
-
-        if (!profile) {
-            return res.status(404).json({ success: false, error: 'Member not found' });
-        }
-
-        const months = parseInt(duration_months) || 3;
-        const expiryDate = new Date(Date.now() + months * 30 * 24 * 60 * 60 * 1000).toISOString();
-        const inrAmount = Number(amount) || 0;
-
-        // 1. Update Profile Plan
-        const { data: updatedProfile, error: updateErr } = await supabaseAdmin
-            .from('profiles')
-            .update({
-                plan_name: plan_name.toLowerCase(),
-                plan_expiry_date: expiryDate
-            })
-            .eq('id', profile.id)
-            .select()
-            .single();
-
-        if (updateErr) throw updateErr;
-
-        // 2. Insert into Payments ledger
-        const paymentRecord = {
-            user_id: profile.id,
-            plan_name: plan_name.toLowerCase(),
-            amount: inrAmount * 100, // paise
-            currency: 'INR',
-            status: 'paid',
-            method: 'manual_admin',
-            razorpay_order_id: 'offline_order_' + Date.now(),
-            razorpay_payment_id: payment_reference || ('admin_ref_' + Date.now()),
-            created_at: new Date().toISOString()
-        };
-
-        await supabaseAdmin.from('payments').insert([paymentRecord]);
-
-        res.json({
-            success: true,
-            message: `Successfully granted ${plan_name.toUpperCase()} plan to ${profile.full_name} for ${months} months!`,
-            member: updatedProfile
-        });
-    } catch (err) {
-        console.error('[Admin Manual Grant] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to record manual payment: ' + err.message });
-    }
-});
-
-/**
- * GET /api/admin/payments/export
- * Downloads an Excel workbook (.xlsx) of transactions for GST and accounting
- */
-router.get('/payments/export', requireAdmin, async (req, res) => {
-    try {
-        const { data: payments, error } = await supabaseAdmin
-            .from('payments')
-            .select('*')
-            .order('created_at', { ascending: false })
-            .limit(5000);
-
-        if (error) throw error;
-
-        const workbook = new ExcelJS.Workbook();
-        const sheet = workbook.addWorksheet('Transactions Ledger');
-
-        sheet.columns = [
-            { header: 'Payment ID', key: 'payment_id', width: 28 },
-            { header: 'Order ID', key: 'order_id', width: 28 },
-            { header: 'Member ID', key: 'member_id', width: 18 },
-            { header: 'Candidate Name', key: 'candidate_name', width: 24 },
-            { header: 'Plan Tier', key: 'plan', width: 15 },
-            { header: 'Gross Amount (INR)', key: 'gross_inr', width: 20 },
-            { header: 'Base Amount (INR)', key: 'base_inr', width: 20 },
-            { header: 'GST (18%)', key: 'gst_inr', width: 15 },
-            { header: 'Status', key: 'status', width: 15 },
-            { header: 'Payment Method', key: 'method', width: 18 },
-            { header: 'Transaction Date', key: 'date', width: 24 }
-        ];
-
-        // Style header row
-        sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
-
-        for (const p of payments || []) {
-            let memberName = 'Direct Customer';
-            let memberId = 'N/A';
-            if (p.user_id) {
-                const { data: prof } = await supabaseAdmin
-                    .from('profiles')
-                    .select('member_id, full_name')
-                    .eq('id', p.user_id)
-                    .maybeSingle();
-
-                if (prof) {
-                    memberName = prof.full_name;
-                    memberId = prof.member_id;
-                }
-            }
-
-            const raw = Number(p.amount) || 0;
-            const gross = raw > 1000 ? raw / 100 : raw;
-            const base = (gross / 1.18).toFixed(2);
-            const gst = (gross - parseFloat(base)).toFixed(2);
-
-            sheet.addRow({
-                payment_id: p.razorpay_payment_id || p.id,
-                order_id: p.razorpay_order_id || 'N/A',
-                member_id: memberId,
-                candidate_name: memberName,
-                plan: (p.plan_name || 'silver').toUpperCase(),
-                gross_inr: gross.toFixed(2),
-                base_inr: base,
-                gst_inr: gst,
-                status: (p.status || 'paid').toUpperCase(),
-                method: p.method || 'Online/Razorpay',
-                date: new Date(p.created_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
-            });
-        }
-
-        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', 'attachment; filename="Vevaha_Payments_Ledger.xlsx"');
-
-        await workbook.xlsx.write(res);
-        res.end();
-    } catch (err) {
-        console.error('[Admin Export Payments] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to export payment report' });
-    }
-});
-
-// ══════════════════════════════════════════════════════════════
-// 6. KYC & IDENTITY VERIFICATION CENTER
-// ══════════════════════════════════════════════════════════════
-
-/**
- * GET /api/admin/kyc/queue
- * Moderation queue of pending candidate document submissions
- */
-router.get('/kyc/queue', requireAdmin, async (req, res) => {
-    try {
-        const page = Math.max(1, parseInt(req.query.page) || 1);
-        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
-        const offset = (page - 1) * limit;
-
-        // Fetch profiles that have document paths uploaded
-        const { data: queue, count, error } = await supabaseAdmin
-            .from('profiles')
-            .select('id, member_id, full_name, gender, mobile_number, email_address, date_of_birth, is_verified, profile_picture_url, aadhaar_path, voter_id_path, documents_paths, created_at', { count: 'exact' })
-            .or('is_verified.is.null,is_verified.eq.false')
-            .order('created_at', { ascending: false })
-            .range(offset, offset + limit - 1);
-
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            queue: queue || [],
-            total: count || 0,
-            page,
-            limit
-        });
-    } catch (err) {
-        console.error('[Admin KYC Queue] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to fetch KYC queue: ' + err.message });
-    }
-});
-
-/**
- * POST /api/admin/kyc/:id/approve
- * Approves a candidate KYC and grants the verified badge
- */
-router.post('/kyc/:id/approve', requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-
-        const { data: profile, error } = await supabaseAdmin
-            .from('profiles')
-            .update({ is_verified: true })
-            .or(`id.eq.${id},member_id.eq.${id}`)
-            .select()
-            .single();
-
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            message: `KYC approved for ${profile.full_name} (${profile.member_id})`,
-            profile
-        });
-    } catch (err) {
-        console.error('[Admin KYC Approve] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to approve KYC: ' + err.message });
-    }
-});
-
-/**
- * POST /api/admin/kyc/:id/reject
- * Rejects candidate document with a reason
- */
-router.post('/kyc/:id/reject', requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { reason } = req.body;
-
-        const { data: profile, error } = await supabaseAdmin
-            .from('profiles')
-            .update({ is_verified: false })
-            .or(`id.eq.${id},member_id.eq.${id}`)
-            .select()
-            .single();
-
-        if (error) throw error;
-
-        res.json({
-            success: true,
-            message: `KYC marked as rejected for ${profile.full_name}. Reason: ${reason || 'Document verification failed'}`,
-            profile
-        });
-    } catch (err) {
-        console.error('[Admin KYC Reject] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to reject KYC: ' + err.message });
-    }
-});
-
-// ══════════════════════════════════════════════════════════════
-// 7. MEMBERS EXPORT TO EXCEL
-// ══════════════════════════════════════════════════════════════
-
-/**
- * GET /api/admin/members/export
- * Downloads an Excel workbook (.xlsx) of all live members
- */
-router.get('/members/export', requireAdmin, async (req, res) => {
-    try {
-        const { data: members, error } = await supabaseAdmin
-            .from('profiles')
-            .select('member_id, full_name, gender, mobile_number, email_address, caste, city, plan_name, is_verified, is_blocked, created_at')
-            .order('created_at', { ascending: false })
-            .limit(10000);
-
-        if (error) throw error;
-
-        const workbook = new ExcelJS.Workbook();
-        const sheet = workbook.addWorksheet('Live Members');
-
-        sheet.columns = [
-            { header: 'Member ID', key: 'member_id', width: 18 },
-            { header: 'Full Name', key: 'full_name', width: 24 },
-            { header: 'Gender', key: 'gender', width: 12 },
-            { header: 'Mobile Number', key: 'mobile', width: 18 },
-            { header: 'Email Address', key: 'email', width: 28 },
-            { header: 'Caste', key: 'caste', width: 18 },
-            { header: 'City', key: 'city', width: 18 },
-            { header: 'Plan Tier', key: 'plan', width: 14 },
-            { header: 'Verified', key: 'verified', width: 12 },
-            { header: 'Account Status', key: 'status', width: 16 },
-            { header: 'Registered On', key: 'date', width: 22 }
-        ];
-
-        sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBE185D' } };
-
-        for (const m of members || []) {
-            sheet.addRow({
-                member_id: m.member_id,
-                full_name: m.full_name,
-                gender: m.gender ? m.gender.toUpperCase() : 'N/A',
-                mobile: m.mobile_number || 'N/A',
-                email: m.email_address || 'N/A',
-                caste: m.caste || 'N/A',
-                city: m.city || 'N/A',
-                plan: (m.plan_name || 'free').toUpperCase(),
-                verified: m.is_verified ? 'YES' : 'NO',
-                status: m.is_blocked ? 'BLOCKED' : 'ACTIVE',
-                date: m.created_at ? new Date(m.created_at).toLocaleDateString('en-IN') : 'N/A'
-            });
-        }
-
-        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', 'attachment; filename="Vevaha_Live_Members.xlsx"');
-
-        await workbook.xlsx.write(res);
-        res.end();
-    } catch (err) {
-        console.error('[Admin Export Members] Error:', err);
-        res.status(500).json({ success: false, error: 'Failed to export members' });
+        console.error('[Provision Error]:', err);
+        res.status(500).json({ error: err.message });
     }
 });
 

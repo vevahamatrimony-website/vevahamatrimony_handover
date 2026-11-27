@@ -1092,6 +1092,22 @@
                 var p = await syncProfile();
                 if (!p) return;
 
+                // --- Moderation Status Banner ---
+                const alertEl = document.getElementById('homeAlert');
+                if (alertEl && p) {
+                    const statusStr = String(p.profile_status || '').toLowerCase();
+                    if (statusStr.includes('reject')) {
+                        const reason = String(p.profile_status).replace(/^(rejected|photo_rejected):\s*/i, '') || 'Photo or document did not meet verification criteria.';
+                        alertEl.className = 'rounded-2xl p-5 border-2 border-red-200 bg-red-50 text-red-800 flex items-center justify-between shadow-sm';
+                        alertEl.innerHTML = `<div class="flex items-center gap-3"><i class="fas fa-circle-exclamation text-2xl text-red-500"></i><div><p class="font-bold">Your photo or document was rejected by admin</p><p class="text-xs text-red-600 mt-0.5">${reason}</p></div></div><a href="account-settings.html" class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition whitespace-nowrap">Re-upload Now</a>`;
+                        alertEl.classList.remove('hidden');
+                    } else if (p.hide_photo && p.profile_picture_url) {
+                        alertEl.className = 'rounded-2xl p-4 border border-amber-200 bg-amber-50 text-amber-800 flex items-center justify-between text-xs';
+                        alertEl.innerHTML = `<div class="flex items-center gap-2"><i class="fas fa-clock text-amber-500 text-base"></i><span>Your profile photo is currently under admin review and will be visible to matches once approved.</span></div><a href="account-settings.html" class="font-bold underline text-amber-900 ml-2">Edit</a>`;
+                        alertEl.classList.remove('hidden');
+                    }
+                }
+
                 // --- Fetch & Update Dynamic Stats ---
                 try {
                     const stats = await VM.profile.stats();

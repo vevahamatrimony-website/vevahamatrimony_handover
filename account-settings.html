@@ -174,7 +174,7 @@ body { background: linear-gradient(135deg, #fdf2f8 0%, #fce7f3 50%, #fbcfe8 100%
                                     title="Email cannot be changed"><p class="text-xs text-gray-500 mt-1"><i class="fas fa-lock mr-1"></i>Email cannot be
                                     changed</p></div><div><label class="block text-gray-700 font-semibold mb-3">Member ID</label><input type="text" name="memberId" readonly
                                     class="w-full form-input h-12 field-disabled" title="Member ID is auto-generated"><p class="text-xs text-gray-500 mt-1"><i class="fas fa-lock mr-1"></i>Auto-generated ID
-                                </p></div></div></div><!-- Profile Photo Section --><div class="mb-10"><h2 class="text-2xl font-bold text-gray-800 mb-6 flex items-center"><i class="fas fa-camera text-pink-600 mr-3"></i>
+                                </p></div></div></div><!-- Moderation Notice --><div id="moderationNotice" class="hidden mb-8 p-5 rounded-2xl shadow-sm"></div><!-- Profile Photo Section --><div class="mb-10"><h2 class="text-2xl font-bold text-gray-800 mb-6 flex items-center"><i class="fas fa-camera text-pink-600 mr-3"></i>
                             Profile Picture
                         </h2><div class="bg-pink-50 border-2 border-dashed border-pink-300 rounded-xl p-8"><div class="text-center"><div class="mb-4"><img id="profilePhotoPreview" src="" alt="Profile Photo"
                                         class="w-48 h-48 object-cover rounded-xl shadow-lg mx-auto border-4 border-white"
@@ -644,6 +644,22 @@ Address
 
                     // Render Horoscope Document preview
                     renderHoroscopePreview(p.horoscope_file_path || p.horoscope_path);
+
+                    // Moderation & Review Status Banner
+                    const modNotice = document.getElementById('moderationNotice');
+                    if (modNotice) {
+                        const statusStr = String(p.profile_status || '').toLowerCase();
+                        if (statusStr.includes('reject')) {
+                            const reason = String(p.profile_status).replace(/^(rejected|photo_rejected):\s*/i, '') || 'Photo or document did not meet verification criteria (e.g. mobile number detected).';
+                            modNotice.className = 'mb-8 p-5 rounded-2xl bg-red-50 border-2 border-red-200 text-red-800 flex items-start gap-4 shadow-sm';
+                            modNotice.innerHTML = `<i class="fas fa-circle-exclamation text-2xl mt-0.5 text-red-500"></i><div><h4 class="font-bold text-base text-red-900">Uploaded Photo / Document Rejected</h4><p class="text-sm mt-1"><b>Reason:</b> ${reason}</p><p class="text-xs text-red-700 mt-2 font-medium">Please re-upload a clear photo or horoscope chart below. Mobile numbers or contact details on images are strictly prohibited.</p></div>`;
+                            modNotice.classList.remove('hidden');
+                        } else if (p.hide_photo && p.profile_picture_url) {
+                            modNotice.className = 'mb-8 p-5 rounded-2xl bg-amber-50 border-2 border-amber-200 text-amber-800 flex items-start gap-4 shadow-sm';
+                            modNotice.innerHTML = `<i class="fas fa-clock text-2xl mt-0.5 text-amber-500"></i><div><h4 class="font-bold text-base text-amber-900">Photo Under Administration Review</h4><p class="text-xs text-amber-700 mt-1">Your photo has been uploaded and is currently hidden from matches while waiting for moderation approval.</p></div>`;
+                            modNotice.classList.remove('hidden');
+                        }
+                    }
 
                     // Show Form
                     loadingState.classList.add('hidden');

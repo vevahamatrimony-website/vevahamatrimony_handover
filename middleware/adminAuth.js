@@ -4,19 +4,49 @@ const { supabaseAdmin } = require('../lib/supabase');
 const JWT_SECRET = process.env.JWT_SECRET || 'vevaha-admin-secret-key-32-chars-long';
 
 /**
+ * Parse standard HTTP Cookie header into key-value map
+ */
+function parseCookies(req) {
+    const list = {};
+    const cookieHeader = req.headers.cookie;
+    if (!cookieHeader) return list;
+    cookieHeader.split(';').forEach(cookie => {
+        const parts = cookie.split('=');
+        const name = parts[0]?.trim();
+        if (!name) return;
+        const val = parts.slice(1).join('=').trim();
+        try {
+            list[name] = decodeURIComponent(val);
+        } catch (_) {
+            list[name] = val;
+        }
+    });
+    return list;
+}
+
+/**
+ * Extract admin token from request (Cookie 'vm_admin' or Authorization Bearer)
+ */
+function getAdminToken(req) {
+    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+        return req.headers.authorization.split(' ')[1];
+    }
+    const cookies = parseCookies(req);
+    if (cookies.vm_admin) {
+        return cookies.vm_admin;
+    }
+    return null;
+}
+
+/**
  * Admin Authentication Middleware
- * Validates JWT token and ensures requester has 'admin' privileges
+ * Validates JWT token and ensures requester has 'owner' or 'staff' or 'admin' privileges
  */
 async function requireAdmin(req, res, next) {
     try {
-        const authHeader = req.headers.authorization;
-        if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            return res.status(401).json({ success: false, error: 'Unauthorized: Admin authentication token required' });
-        }
-
-        const token = authHeader.split(' ')[1];
+        const token = getAdminToken(req);
         if (!token) {
-            return res.status(401).json({ success: false, error: 'Unauthorized: Empty token provided' });
+            return res.status(401).json({ success: false, error: 'Unauthorized: Admin authentication required' });
         }
 
         let decoded;
@@ -27,40 +57,36 @@ async function requireAdmin(req, res, next) {
             try {
                 const { data: { user }, error } = await supabaseAdmin.auth.getUser(token);
                 if (!error && user) {
-                    // Check if this user is marked as admin or matches admin email
                     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@vevahamatrimony.com').toLowerCase();
-                    const supportEmail = 'support@vevahamatrimony.com';
                     const userEmail = (user.email || '').toLowerCase();
+                    const isStaff = user.user_metadata?.staff_account === true;
 
-                    if (userEmail === adminEmail || userEmail === supportEmail) {
-                        req.adminUser = { id: user.id, email: user.email, role: 'admin' };
+                    if (userEmail === adminEmail || isStaff) {
+                        req.adminUser = {
+                            id: user.id,
+                            email: user.email,
+                            name: user.user_metadata?.name || (isStaff ? 'Staff Worker' : 'Administrator'),
+                            role: isStaff ? 'staff' : 'owner'
+                        };
                         return next();
                     }
-
-                    // Check profile is_admin flag if table column exists
-                    try {
-                        const { data: profile } = await supabaseAdmin
-                            .from('profiles')
-                            .select('is_admin')
-                            .eq('id', user.id)
-                            .maybeSingle();
-
-                        if (profile && profile.is_admin === true) {
-                            req.adminUser = { id: user.id, email: user.email, role: 'admin' };
-                            return next();
-                        }
-                    } catch (_) {}
                 }
             } catch (_) {}
 
-            return res.status(401).json({ success: false, error: 'Unauthorized: Invalid or expired admin session' });
+            return res.status(401).json({ success: false, error: 'Session expired' });
         }
 
-        if (!decoded || decoded.role !== 'admin') {
-            return res.status(403).json({ success: false, error: 'Forbidden: Administrator privileges required' });
+        if (!decoded || !['owner', 'staff', 'admin'].includes(decoded.role)) {
+            return res.status(403).json({ success: false, error: 'Forbidden: Admin access required' });
         }
 
-        req.adminUser = decoded;
+        req.adminUser = {
+            id: decoded.id || 'admin-root',
+            email: decoded.email || 'vevaha@vevahamatrimony.com',
+            username: decoded.username || (decoded.role === 'owner' ? 'vevaha' : 'worker'),
+            name: decoded.name || (decoded.role === 'owner' ? 'Owner' : 'Staff Worker'),
+            role: decoded.role === 'staff' ? 'staff' : 'owner'
+        };
         next();
     } catch (err) {
         console.error('[adminAuth] Error:', err.message);
@@ -69,15 +95,28 @@ async function requireAdmin(req, res, next) {
 }
 
 /**
+ * Require Owner Role (restricted modules like packages, series, staff management, revenue reports)
+ */
+function requireOwner(req, res, next) {
+    requireAdmin(req, res, () => {
+        if (req.adminUser && req.adminUser.role === 'owner') {
+            return next();
+        }
+        return res.status(403).json({ success: false, error: 'Access restricted to Owner account' });
+    });
+}
+
+/**
  * Generate an Admin JWT token
  */
-function generateAdminToken(adminData, expiresIn = '24h') {
+function generateAdminToken(adminData, expiresIn = '30d') {
     return jwt.sign(
         {
             id: adminData.id || 'admin-root',
             email: adminData.email,
-            name: adminData.name || 'System Administrator',
-            role: 'admin'
+            username: adminData.username || '',
+            name: adminData.name || (adminData.role === 'owner' ? 'Owner' : 'Staff Worker'),
+            role: adminData.role || 'owner'
         },
         JWT_SECRET,
         { expiresIn }
@@ -86,6 +125,9 @@ function generateAdminToken(adminData, expiresIn = '24h') {
 
 module.exports = {
     requireAdmin,
+    requireOwner,
     generateAdminToken,
+    parseCookies,
+    getAdminToken,
     JWT_SECRET
 };

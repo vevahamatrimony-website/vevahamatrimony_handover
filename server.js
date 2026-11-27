@@ -167,8 +167,8 @@ app.get('/favicon.ico', (req, res) => {
 });
 
 // Admin portal direct route shortcuts
-app.get('/admin', (req, res) => res.sendFile(path.join(staticPath, 'admin.html')));
-app.get('/admin/login', (req, res) => res.sendFile(path.join(staticPath, 'admin-login.html')));
+app.get(['/admin', '/admin/'], (req, res) => res.sendFile(path.join(staticPath, 'admin', 'index.html')));
+app.get(['/admin/login', '/admin/login.html'], (req, res) => res.sendFile(path.join(staticPath, 'admin', 'login.html')));
 
 app.use(express.static(staticPath));
 

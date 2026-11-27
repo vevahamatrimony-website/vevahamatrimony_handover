@@ -78,8 +78,9 @@ router.post('/check-image', handleMulterError(uploadPhoto), async (req, res) => 
 // ══════════════════════════════════════════════════════════════
 // UPLOAD PROFILE PHOTO — POST /api/upload/photo
 // bucket: profile-pictures / member_id / profile.ext
+// Note: OCR screening is moved to Admin Moderation. Photo is initially hidden until admin approves.
 // ══════════════════════════════════════════════════════════════
-router.post('/photo', requireAuth, handleMulterError(uploadPhoto), rejectIfImageContainsPhone('profile photo'), async (req, res) => {
+router.post('/photo', requireAuth, handleMulterError(uploadPhoto), async (req, res) => {
     try {
         if (!req.file) return res.status(400).json({ error: 'No photo file uploaded' });
 
@@ -96,13 +97,15 @@ router.post('/photo', requireAuth, handleMulterError(uploadPhoto), rejectIfImage
             .from('profile-pictures')
             .getPublicUrl(filePath);
 
-        // Update profile row
+        // Update profile row: hide_photo = true, photo_approved = false until Admin review
         await withTimeout(
             supabaseAdmin
                 .from('profiles')
                 .update({
                     profile_photo_path: filePath,
-                    profile_picture_url: urlData.publicUrl
+                    profile_picture_url: urlData.publicUrl,
+                    hide_photo: true,
+                    profile_status: 'pending_verification'
                 })
                 .eq('id', req.userId),
             TIMEOUT_MS.QUERY,
@@ -110,9 +113,11 @@ router.post('/photo', requireAuth, handleMulterError(uploadPhoto), rejectIfImage
         );
 
         res.json({
-            message: 'Profile photo uploaded',
+            message: 'Profile photo uploaded successfully. It will be visible to other members once verified by administration.',
             photo_url: urlData.publicUrl,
-            path: filePath
+            path: filePath,
+            photo_approved: false,
+            hide_photo: true
         });
 
     } catch (err) {
@@ -176,8 +181,9 @@ router.post('/document', requireAuth, handleMulterError(uploadDocument), async (
 // ══════════════════════════════════════════════════════════════
 // UPLOAD HOROSCOPE — POST /api/upload/horoscope
 // bucket: horoscopes / member_id / horoscope.ext
+// Note: Horoscope is initially unapproved until Admin review
 // ══════════════════════════════════════════════════════════════
-router.post('/horoscope', requireAuth, handleMulterError(uploadHoroscope), rejectIfImageContainsPhone('horoscope image'), async (req, res) => {
+router.post('/horoscope', requireAuth, handleMulterError(uploadHoroscope), async (req, res) => {
     try {
         if (!req.file) return res.status(400).json({ error: 'No horoscope file uploaded' });
 
@@ -192,15 +198,21 @@ router.post('/horoscope', requireAuth, handleMulterError(uploadHoroscope), rejec
         await withTimeout(
             supabaseAdmin
                 .from('profiles')
-                .update({ horoscope_path: filePath, horoscope_file_path: filePath })
+                .update({ 
+                    horoscope_path: filePath, 
+                    horoscope_file_path: filePath,
+                    hide_horoscope: true,
+                    profile_status: 'pending_verification'
+                })
                 .eq('id', req.userId),
             TIMEOUT_MS.QUERY,
             'updateProfileHoroscope'
         );
 
         res.json({
-            message: 'Horoscope uploaded',
-            path: filePath
+            message: 'Horoscope uploaded successfully. It will be verified by administration.',
+            path: filePath,
+            jathagam_approved: false
         });
 
     } catch (err) {
