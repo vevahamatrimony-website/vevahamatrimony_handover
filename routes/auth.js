@@ -777,46 +777,72 @@ router.post('/login', async (req, res) => {
         let { email, password } = req.body;
 
         if (!email || !password) {
-            return res.status(400).json({ error: 'Email/Mobile and password required' });
+            return res.status(400).json({ error: 'Member ID, Email, or Mobile and password required' });
         }
 
-        email = String(email).trim();
+        const identifier = String(email).trim();
+        let authEmail = identifier;
+        let prof = null;
 
-        // If identifier does not have '@', treat it as a mobile number and resolve to user's auth email
-        if (!email.includes('@')) {
-            let m = email.replace(/\D/g, '');
+        // 1. Check if identifier matches a Member ID (case-insensitive, e.g. VM22000002)
+        const { data: memberProf } = await supabaseAdmin
+            .from('profiles')
+            .select('id, email_address, member_id, mobile_number')
+            .ilike('member_id', identifier)
+            .maybeSingle();
+
+        if (memberProf) {
+            prof = memberProf;
+        } else if (!identifier.includes('@')) {
+            // 2. Check if identifier is a Mobile Number
+            let m = identifier.replace(/\D/g, '');
             if (m.startsWith('91') && m.length === 12) m = m.slice(2);
             if (m.startsWith('0') && m.length === 11) m = m.slice(1);
 
-            const formats = [`+91${m}`, `91${m}`, m];
-            let prof = null;
-            for (const fmt of formats) {
-                const { data } = await supabaseAdmin.from('profiles').select('id, email_address').eq('mobile_number', fmt).maybeSingle();
-                if (data) { prof = data; break; }
-            }
-
-            if (prof) {
-                // Try to get auth email from auth.users
-                try {
-                    const { data: aUser } = await supabaseAdmin.auth.admin.getUserById(prof.id);
-                    if (aUser?.user?.email) {
-                        email = aUser.user.email;
-                    }
-                } catch (_) {}
-
-                if (!email.includes('@') && prof.email_address) {
-                    email = prof.email_address;
+            if (m.length >= 10) {
+                const formats = [`+91${m}`, `91${m}`, m, `+91-${m}`];
+                for (const fmt of formats) {
+                    const { data } = await supabaseAdmin
+                        .from('profiles')
+                        .select('id, email_address, member_id, mobile_number')
+                        .eq('mobile_number', fmt)
+                        .maybeSingle();
+                    if (data) { prof = data; break; }
                 }
             }
+        } else {
+            // 3. Identifier contains '@' (standard email)
+            const { data: emailProf } = await supabaseAdmin
+                .from('profiles')
+                .select('id, email_address, member_id, mobile_number')
+                .ilike('email_address', identifier)
+                .maybeSingle();
+            if (emailProf) {
+                prof = emailProf;
+            }
         }
 
-        const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+        // If a profile was found, resolve the user's primary Supabase Auth email
+        if (prof) {
+            try {
+                const { data: aUser } = await supabaseAdmin.auth.admin.getUserById(prof.id);
+                if (aUser?.user?.email) {
+                    authEmail = aUser.user.email;
+                }
+            } catch (_) {}
+
+            if (!authEmail.includes('@') && prof.email_address) {
+                authEmail = prof.email_address;
+            }
+        }
+
+        const { data, error } = await supabase.auth.signInWithPassword({ email: authEmail, password });
 
         if (error) {
-            return res.status(401).json({ error: 'Invalid email or password' });
+            return res.status(401).json({ error: 'Invalid Member ID, Email, or Password' });
         }
 
-        // Fetch profile for this user
+        // Fetch full profile for this user
         const { data: profile } = await supabaseAdmin
             .from('profiles')
             .select('*')
