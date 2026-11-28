@@ -2509,6 +2509,9 @@ window.handleDocumentFileUpload = function(e) {
  // Redirect to billing page after registration
  const regGender = (d.gender || '').toLowerCase();
  localStorage.setItem('reg_gender_hint', regGender);
+ if (resp && resp.member_id) localStorage.setItem('reg_member_id', resp.member_id);
+ if (d.fullName || d.full_name) localStorage.setItem('reg_full_name', d.fullName || d.full_name);
+ if (d.mobile || d.mobile_number) localStorage.setItem('reg_mobile', d.mobile || d.mobile_number);
  setTimeout(function () {
  window.location.href = 'billing.html?new_registration=1';
  }, 800);

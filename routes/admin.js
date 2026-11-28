@@ -1311,30 +1311,134 @@ router.post('/manual-payments/test-telegram', requireAdmin, (req, res) => {
 });
 
 router.get('/manual-payments', requireAdmin, (req, res) => {
-    res.json({ rows: MANUAL_PAYMENTS_LIST.items || [], total: (MANUAL_PAYMENTS_LIST.items || []).length });
+    MANUAL_PAYMENTS_LIST = loadJson('manual_payments.json', { items: [] });
+    const all = MANUAL_PAYMENTS_LIST.items || [];
+    const status = req.query.status;
+    const qStr = (req.query.q || '').trim().toLowerCase();
+
+    const counts = {
+        submitted: all.filter(x => x.status === 'submitted').length,
+        opened: all.filter(x => x.status === 'opened').length,
+        approved: all.filter(x => x.status === 'approved').length,
+        rejected: all.filter(x => x.status === 'rejected').length
+    };
+
+    let filtered = all;
+    if (status && status !== 'all') {
+        filtered = filtered.filter(x => x.status === status);
+    }
+    if (qStr) {
+        filtered = filtered.filter(x =>
+            (x.full_name || '').toLowerCase().includes(qStr) ||
+            (x.member_id || '').toLowerCase().includes(qStr) ||
+            (x.mobile_number || '').includes(qStr) ||
+            (x.utr || '').toLowerCase().includes(qStr)
+        );
+    }
+
+    filtered.sort((a, b) => new Date(b.created_at || b.submitted_at || 0) - new Date(a.created_at || a.submitted_at || 0));
+
+    res.json({
+        rows: filtered,
+        total: filtered.length,
+        page_size: 20,
+        counts
+    });
 });
 
 router.get('/manual-payments/:id/screenshot', requireAdmin, (req, res) => {
+    MANUAL_PAYMENTS_LIST = loadJson('manual_payments.json', { items: [] });
     const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
     res.json({ url: item?.screenshot_url || '/images/vevaha-logo.png' });
 });
 
 router.post('/manual-payments/:id/approve', requireAdmin, async (req, res) => {
     try {
+        MANUAL_PAYMENTS_LIST = loadJson('manual_payments.json', { items: [] });
         const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
-        if (item) item.status = 'approved';
+        if (!item) return res.status(404).json({ error: 'Manual payment request not found' });
+
+        const { reference } = req.body;
+        const receiptNo = `MAN-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(-6).toUpperCase()}`;
+
+        const planKey = (item.plan_name || 'silver').toLowerCase();
+        const durationMap = { silver: 30, gold: 90, diamond: 180, vip: 365 };
+        const durationDays = durationMap[planKey] || 30;
+        const expiryDate = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
+
+        // Find member in profiles
+        let targetUserId = item.user_id;
+        if (!targetUserId && item.member_id) {
+            const { data: prof } = await supabaseAdmin.from('profiles').select('id').eq('member_id', item.member_id).maybeSingle();
+            if (prof) targetUserId = prof.id;
+        }
+        if (!targetUserId && item.mobile_number) {
+            const cleanM = cleanPhone(item.mobile_number);
+            const { data: prof } = await supabaseAdmin.from('profiles').select('id').ilike('mobile_number', `%${cleanM}%`).maybeSingle();
+            if (prof) targetUserId = prof.id;
+        }
+
+        let membershipResult = { after: { plan: planKey, expiry: expiryDate } };
+
+        if (targetUserId) {
+            // Update profile
+            await supabaseAdmin.from('profiles').update({
+                plan_name: planKey,
+                plan_expiry_date: expiryDate,
+                membership_status: 'active',
+                membership_updated_at: new Date().toISOString(),
+                last_payment_date: new Date().toISOString()
+            }).eq('id', targetUserId);
+
+            // Record in ledger payments table
+            await supabaseAdmin.from('payments').insert({
+                user_id: targetUserId,
+                plan_name: planKey,
+                amount: Number(item.amount) || 0,
+                currency: 'INR',
+                status: 'paid',
+                method: 'manual',
+                razorpay_payment_id: receiptNo,
+                razorpay_order_id: reference || item.utr || receiptNo,
+                created_at: new Date().toISOString()
+            });
+        } else {
+            membershipResult.error = 'Profile not found to attach plan automatically. Please check Member ID.';
+        }
+
+        // Update item in manual_payments.json
+        item.status = 'approved';
+        item.reviewed_by = req.adminUser.name || 'Admin';
+        item.reviewed_at = new Date().toISOString();
+        item.admin_note = reference || item.utr || 'Approved by admin';
+        item.receipt_no = receiptNo;
+
         saveJson('manual_payments.json', MANUAL_PAYMENTS_LIST);
-        res.json({ success: true });
+
+        res.json({
+            success: true,
+            receipt_no: receiptNo,
+            membership: membershipResult,
+            payment: item
+        });
     } catch (err) {
+        console.error('[Manual Pay Approve Error]:', err);
         res.status(500).json({ error: err.message });
     }
 });
 
 router.post('/manual-payments/:id/reject', requireAdmin, (req, res) => {
+    MANUAL_PAYMENTS_LIST = loadJson('manual_payments.json', { items: [] });
     const item = (MANUAL_PAYMENTS_LIST.items || []).find(i => String(i.id) === String(req.params.id));
-    if (item) item.status = 'rejected';
+    if (!item) return res.status(404).json({ error: 'Manual payment request not found' });
+
+    item.status = 'rejected';
+    item.admin_note = req.body.note || 'Rejected by administration';
+    item.reviewed_by = req.adminUser.name || 'Admin';
+    item.reviewed_at = new Date().toISOString();
+
     saveJson('manual_payments.json', MANUAL_PAYMENTS_LIST);
-    res.json({ success: true });
+    res.json({ success: true, message: 'Request marked as rejected' });
 });
 
 // ══════════════════════════════════════════════════════════════

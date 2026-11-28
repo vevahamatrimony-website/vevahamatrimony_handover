@@ -1,0 +1,14 @@
+{
+  "mode": "gateway",
+  "payee_name": "Vevaha Matrimony",
+  "upi_id": "vevaha@okaxis",
+  "gpay_number": "9876543210",
+  "account_name": "Vevaha Matrimony",
+  "account_number": "50200012345678",
+  "ifsc": "HDFC0001234",
+  "bank_name": "HDFC Bank",
+  "branch": "Chennai",
+  "qr_url": "/images/vevaha-logo.png",
+  "instructions": "Scan QR or pay via UPI. Enter the 12-digit UTR number and upload your receipt screenshot below. Plan is activated within 2 hours of verification.",
+  "telegram_recipients": []
+}

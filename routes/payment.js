@@ -1,8 +1,12 @@
 const router = require('express').Router();
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
+const { uploadPhoto, handleMulterError } = require('../middleware/multer');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -20,7 +24,7 @@ function withTimeout(promise, timeoutMs, operation) {
     ]);
 }
 
-// Plan price list (paise = INR x 100) - all prices are GST-inclusive
+// Plan price list fallback (paise = INR x 100)
 const PLAN_PRICES = {
     silver:  117900,   // ₹999 + 18% GST = ₹1,178.82 ~ ₹1,179
     gold:    235900,   // ₹1,999 + 18% GST = ₹2,358.82 ~ ₹2,359
@@ -28,9 +32,231 @@ const PLAN_PRICES = {
     vip:     5899900   // ₹49,999 + 18% GST = ₹58,998.82 ~ ₹58,999
 };
 
+function getDynamicPackages() {
+    try {
+        const pkgFile = path.join(__dirname, '..', 'data', 'packages.json');
+        if (fs.existsSync(pkgFile)) {
+            return JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+        }
+    } catch (_) {}
+    return null;
+}
+
+function getPlanPrices() {
+    const data = getDynamicPackages();
+    if (data && data.packages) {
+        const map = {};
+        for (const [k, v] of Object.entries(data.packages)) {
+            const tot = v.total_price || Math.round((v.base_price || 0) * 1.18);
+            map[k] = Math.round(tot * 100);
+        }
+        return map;
+    }
+    return PLAN_PRICES;
+}
+
 const razorpay = new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET
+    key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_placeholder',
+    key_secret: process.env.RAZORPAY_KEY_SECRET || 'secret_placeholder'
+});
+
+// ══════════════════════════════════════════════════════════════
+// PUBLIC PAYMENT SETTINGS & MODE — GET /api/payment/settings
+// ══════════════════════════════════════════════════════════════
+router.get('/settings', (req, res) => {
+    try {
+        const sFile = path.join(__dirname, '..', 'data', 'manual_pay_settings.json');
+        let settings = { mode: 'gateway' };
+        if (fs.existsSync(sFile)) {
+            settings = JSON.parse(fs.readFileSync(sFile, 'utf8'));
+        }
+        res.json({
+            mode: settings.mode || 'gateway',
+            qr_url: settings.qr_url || '',
+            payee_name: settings.payee_name || 'Vevaha Matrimony',
+            upi_id: settings.upi_id || '',
+            gpay_number: settings.gpay_number || '',
+            account_name: settings.account_name || '',
+            account_number: settings.account_number || '',
+            ifsc: settings.ifsc || '',
+            bank_name: settings.bank_name || '',
+            branch: settings.branch || '',
+            instructions: settings.instructions || ''
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ══════════════════════════════════════════════════════════════
+// PUBLIC PACKAGES LIST — GET /api/payment/packages
+// ══════════════════════════════════════════════════════════════
+router.get('/packages', (req, res) => {
+    const pkgs = getDynamicPackages();
+    if (pkgs) return res.json(pkgs);
+    res.json({
+        packages: {
+            silver: { key: 'silver', name: 'Silver Plan', base_price: 999, total_price: 1179, duration_days: 30, duration_label: '1 Month' },
+            gold: { key: 'gold', name: 'Gold Plan', base_price: 1999, total_price: 2359, duration_days: 90, duration_label: '3 Months' },
+            diamond: { key: 'diamond', name: 'Diamond Plan', base_price: 3999, total_price: 4719, duration_days: 180, duration_label: '6 Months' },
+            vip: { key: 'vip', name: 'VIP Plan', base_price: 49999, total_price: 58999, duration_days: 365, duration_label: '12 Months' }
+        }
+    });
+});
+
+// ══════════════════════════════════════════════════════════════
+// SUBMIT MANUAL PAYMENT PROOF — POST /api/payment/manual-submit
+// ══════════════════════════════════════════════════════════════
+const multer = require('multer');
+const paymentProofUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 }
+}).fields([
+    { name: 'screenshot', maxCount: 1 },
+    { name: 'receipt', maxCount: 1 },
+    { name: 'photo', maxCount: 1 }
+]);
+
+router.post('/manual-submit', (req, res, next) => {
+    paymentProofUpload(req, res, (err) => {
+        if (err) return res.status(400).json({ error: err.message || 'File upload error' });
+        next();
+    });
+}, async (req, res) => {
+    try {
+        const { plan, amount, utr, interest_member_id } = req.body;
+        let userId = req.body.user_id || null;
+        let memberId = req.body.member_id || '';
+        let fullName = req.body.full_name || req.body.candidate_name || '';
+        let mobile = req.body.mobile_number || req.body.candidate_mobile || '';
+        let email = req.body.email || req.body.candidate_email || '';
+
+        // Check if caller sent auth header
+        const authHeader = req.headers.authorization;
+        if (authHeader && authHeader.startsWith('Bearer ')) {
+            const token = authHeader.split(' ')[1];
+            try {
+                const { data: { user } } = await supabaseAdmin.auth.getUser(token);
+                if (user) {
+                    userId = user.id;
+                    const { data: profile } = await supabaseAdmin.from('profiles').select('*').eq('id', user.id).maybeSingle();
+                    if (profile) {
+                        memberId = profile.member_id || memberId;
+                        fullName = profile.full_name || fullName;
+                        mobile = profile.mobile_number || mobile;
+                        email = profile.email_address || email;
+                    }
+                }
+            } catch (_) {}
+        }
+
+        const uploadedFile = req.file || (req.files && (req.files.screenshot?.[0] || req.files.receipt?.[0] || req.files.photo?.[0]));
+        let screenshotUrl = '';
+        let screenshotPath = '';
+
+        if (uploadedFile && uploadedFile.buffer) {
+            try {
+                const ext = path.extname(uploadedFile.originalname).toLowerCase() || '.png';
+                const uploadsDir = path.join(__dirname, '..', 'uploads', 'receipts');
+                if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+                const filename = `${memberId || 'guest'}_${Date.now()}${ext}`;
+                const localPath = path.join(uploadsDir, filename);
+                fs.writeFileSync(localPath, uploadedFile.buffer);
+                screenshotPath = `/uploads/receipts/${filename}`;
+                screenshotUrl = `/uploads/receipts/${filename}`;
+
+                // Background upload to Supabase storage if reachable
+                (async () => {
+                    try {
+                        const sPath = `receipts/${filename}`;
+                        await supabaseAdmin.storage.from('documents').upload(sPath, uploadedFile.buffer, {
+                            contentType: uploadedFile.mimetype,
+                            upsert: true
+                        });
+                        const { data: urlData } = supabaseAdmin.storage.from('documents').getPublicUrl(sPath);
+                        if (urlData?.publicUrl) {
+                            screenshotUrl = urlData.publicUrl;
+                        }
+                    } catch (_) {}
+                })();
+            } catch (fileErr) {
+                console.warn('[Receipt local save error]:', fileErr.message);
+            }
+        }
+
+        // Load & append to manual_payments.json
+        const mpFile = path.join(__dirname, '..', 'data', 'manual_payments.json');
+        let mpList = { items: [] };
+        if (fs.existsSync(mpFile)) {
+            try { mpList = JSON.parse(fs.readFileSync(mpFile, 'utf8')); } catch (_) {}
+        }
+
+        const submissionId = `mp_${Date.now()}_${Math.random().toString(36).slice(-4)}`;
+        const newItem = {
+            id: submissionId,
+            user_id: userId,
+            member_id: memberId || 'PENDING',
+            full_name: fullName || 'Candidate',
+            mobile_number: mobile || '',
+            email: email || '',
+            plan_name: plan || 'silver',
+            amount: parseFloat(amount) || 1179,
+            status: 'submitted',
+            utr: utr || req.body.utr_number || '',
+            screenshot_path: screenshotPath,
+            screenshot_url: screenshotUrl,
+            interest_member_id: interest_member_id || null,
+            created_at: new Date().toISOString(),
+            submitted_at: new Date().toISOString()
+        };
+
+        mpList.items = mpList.items || [];
+        mpList.items.unshift(newItem);
+        fs.writeFileSync(mpFile, JSON.stringify(mpList, null, 2), 'utf8');
+
+        // Optional Telegram Alert in background
+        setImmediate(() => {
+            try {
+                const token = process.env.TELEGRAM_BOT_TOKEN;
+                const sFile = path.join(__dirname, '..', 'data', 'manual_pay_settings.json');
+                if (token && fs.existsSync(sFile)) {
+                    const settings = JSON.parse(fs.readFileSync(sFile, 'utf8'));
+                    const recipients = (settings.telegram_recipients || []).filter(r => r.enabled && r.chat_id);
+                    const text = `🔔 *New Manual Payment Received!*\n\n` +
+                        `👤 *Member:* ${newItem.full_name} (${newItem.member_id})\n` +
+                        `📱 *Mobile:* ${newItem.mobile_number || 'N/A'}\n` +
+                        `💎 *Plan:* ${(newItem.plan_name).toUpperCase()}\n` +
+                        `💰 *Amount:* ₹${newItem.amount}\n` +
+                        `🏷️ *UTR / Ref:* \`${newItem.utr || 'Not provided'}\`\n\n` +
+                        `👉 Review & Approve in Admin Panel:\nhttps://vevahamatrimony.com/admin/#manual-pay`;
+
+                    recipients.forEach(r => {
+                        const postData = JSON.stringify({ chat_id: r.chat_id, text, parse_mode: 'Markdown' });
+                        const tReq = https.request({
+                            hostname: 'api.telegram.org',
+                            path: `/bot${token}/sendMessage`,
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(postData) }
+                        });
+                        tReq.on('error', () => {});
+                        tReq.write(postData);
+                        tReq.end();
+                    });
+                }
+            } catch (_) {}
+        });
+
+        res.json({
+            success: true,
+            message: 'Manual payment submitted successfully. Your membership plan will be activated within 2 hours after admin review.',
+            id: submissionId,
+            payment_id: submissionId,
+            receipt_no: submissionId
+        });
+    } catch (err) {
+        console.error('[Manual Submit Error]:', err);
+        res.status(500).json({ error: 'Failed to submit payment proof: ' + err.message });
+    }
 });
 
 // ══════════════════════════════════════════════════════════════
@@ -39,14 +265,15 @@ const razorpay = new Razorpay({
 router.post('/create-order', requireAuth, async (req, res) => {
     try {
         const { plan } = req.body;
+        const activePrices = getPlanPrices();
 
-        if (!plan || !PLAN_PRICES[plan]) {
+        if (!plan || !activePrices[plan]) {
             return res.status(400).json({
-                error: `Invalid plan. Choose from: ${Object.keys(PLAN_PRICES).join(', ')}`
+                error: `Invalid plan. Choose from: ${Object.keys(activePrices).join(', ')}`
             });
         }
 
-        const amount = PLAN_PRICES[plan];
+        const amount = activePrices[plan];
         const currency = 'INR';
 
         // Get user info for receipt

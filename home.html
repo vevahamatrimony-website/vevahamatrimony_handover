@@ -1203,8 +1203,28 @@
                 }
             }
 
+            async function syncPlanDataWithServer() {
+                try {
+                    const res = await fetch('/api/packages');
+                    if (!res.ok) return;
+                    const d = await res.json();
+                    const pkgs = d.packages || d;
+                    PLAN_DATA.forEach(plan => {
+                        const pkg = pkgs[plan.key];
+                        if (pkg) {
+                            const tot = pkg.total_price != null ? pkg.total_price : Math.round(Number(pkg.base_price) * 1.18);
+                            plan.price = '₹' + Number(tot).toLocaleString('en-IN');
+                            if (pkg.duration_label) plan.duration = pkg.duration_label;
+                        }
+                    });
+                } catch (e) {
+                    console.warn('Could not sync PLAN_DATA:', e);
+                }
+            }
+
             // --- UI Rendering ---
-            function renderPlans(currentPlan) {
+            async function renderPlans(currentPlan) {
+                await syncPlanDataWithServer();
                 console.log('Rendering plans for:', currentPlan);
                 const grid = document.getElementById('planGrid');
                 if (!grid) {
@@ -1313,7 +1333,7 @@
             window.closePlanFeaturesModal = () => document.getElementById('planFeaturesModal')?.classList.replace('flex', 'hidden');
 
             window.openPlanModal = (pKey) => {
-                window.location.href = 'billing.html';
+                window.location.href = 'billing.html?plan=' + encodeURIComponent(pKey || '');
             };
 
             window.closePlanModal = () => document.getElementById('planActionModal')?.classList.replace('flex', 'hidden');
@@ -1323,11 +1343,27 @@
                 if (!currentSelectedPlan) return;
 
                 const btn = document.getElementById('payNowBtn');
-                const originalText = btn.innerHTML;
+                const originalText = btn ? btn.innerHTML : '';
+
+                // Check if manual payment mode is enabled
+                try {
+                    if (window.VMManualPayWidget) {
+                        const paySettings = await VMManualPayWidget.getSettings();
+                        if (paySettings && paySettings.mode === 'manual') {
+                            window.closePlanModal();
+                            window.openManualPaymentModal(currentSelectedPlan);
+                            return;
+                        }
+                    }
+                } catch (e) {
+                    console.warn('Manual payment check error:', e);
+                }
 
                 try {
-                    btn.disabled = true;
-                    btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Initializing...';
+                    if (btn) {
+                        btn.disabled = true;
+                        btn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Initializing...';
+                    }
 
                     const resp = await VM.payment.createOrder(currentSelectedPlan);
 
@@ -1644,6 +1680,7 @@
             }
         }
     </script>
+    <script src="manual-payment-widget.js"></script>
     <script src="/pwa-register.js"></script>
     <script src="/pwa-install-banner.js"></script>
 </body>

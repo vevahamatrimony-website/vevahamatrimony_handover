@@ -72,7 +72,7 @@ app.use(globalLimiter);
 // Global request timeout middleware
 // Set timeout for requests: 60s for file uploads, 30s for others
 app.use((req, res, next) => {
-    const isUploadRequest = req.path.includes('/upload') || req.path.includes('/admin-upload');
+    const isUploadRequest = req.path.includes('/upload') || req.path.includes('/admin-upload') || req.path.includes('/manual-submit');
     const timeoutMs = isUploadRequest ? 60000 : 30000; // 60s for uploads, 30s for others
 
     const timeoutId = setTimeout(() => {
@@ -114,6 +114,14 @@ app.use('/api/messages', require('./routes/messages'));
 app.use('/api/calls', require('./routes/calls'));
 app.use('/api/requests', require('./routes/requests'));
 app.use('/api/payment', require('./routes/payment'));
+app.get('/api/packages', (req, res) => {
+    try {
+        const pkgs = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'packages.json'), 'utf8'));
+        res.json({ success: true, packages: pkgs.packages || pkgs });
+    } catch (e) {
+        res.status(500).json({ error: 'Failed to load packages' });
+    }
+});
 app.use('/api/membership', require('./routes/membership'));
 app.use('/api/signal', require('./routes/signal'));
 app.use('/api/contact-message', require('./routes/contact'));

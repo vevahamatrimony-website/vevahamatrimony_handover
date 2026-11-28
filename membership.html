@@ -379,9 +379,9 @@
  <i class="fas fa-medal text-3xl text-gray-600"></i>
  </div>
  <h3 class="text-xl font-bold text-gray-800 mb-2" style="font-family: 'Poppins', sans-serif;">Silver Plan</h3>
- <div class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹999 + GST</div>
- <div class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹1,179 incl. GST)</div>
- <p class="text-gray-500 mb-2">1 Month</p>
+ <div id="price-silver" class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹999 + GST</div>
+ <div id="total-silver" class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹1,179 incl. GST)</div>
+ <p id="duration-silver" class="text-gray-500 mb-2">1 Month</p>
  <div class="bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 mb-4">
  <p class="text-xs text-blue-700 font-semibold flex items-center justify-center">
  <i class="fas fa-sync-alt mr-1"></i>Auto Renewal
@@ -427,9 +427,9 @@
  <i class="fas fa-award text-3xl text-yellow-600"></i>
  </div>
  <h3 class="text-xl font-bold text-gray-800 mb-2" style="font-family: 'Poppins', sans-serif;">Gold Plan</h3>
- <div class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹1,999 + GST</div>
- <div class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹2,359 incl. GST)</div>
- <p class="text-gray-500 mb-6">3 Months</p>
+ <div id="price-gold" class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹1,999 + GST</div>
+ <div id="total-gold" class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹2,359 incl. GST)</div>
+ <p id="duration-gold" class="text-gray-500 mb-6">3 Months</p>
 
  <ul class="text-left space-y-3 mb-8 flex-grow">
  <li class="flex items-center text-gray-700">
@@ -470,9 +470,9 @@
  <i class="fas fa-gem text-3xl text-blue-600"></i>
  </div>
  <h3 class="text-xl font-bold text-gray-800 mb-2" style="font-family: 'Poppins', sans-serif;">Diamond Plan</h3>
- <div class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹3,999 + GST</div>
- <div class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹4,719 incl. GST)</div>
- <p class="text-gray-500 mb-6">6 Months</p>
+ <div id="price-diamond" class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹3,999 + GST</div>
+ <div id="total-diamond" class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹4,719 incl. GST)</div>
+ <p id="duration-diamond" class="text-gray-500 mb-6">6 Months</p>
 
  <ul class="text-left space-y-3 mb-8 flex-grow">
  <li class="flex items-center text-gray-700">
@@ -513,9 +513,9 @@
  <i class="fas fa-crown text-3xl text-pink-600"></i>
  </div>
  <h3 class="text-xl font-bold text-gray-800 mb-2" style="font-family: 'Poppins', sans-serif;">VIP Plan</h3>
- <div class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹49,999 + GST</div>
- <div class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹58,999 incl. GST)</div>
- <p class="text-gray-500 mb-6">12 Months</p>
+ <div id="price-vip" class="text-2xl font-black text-pink-600 mb-1" style="font-family: 'Arial Black', 'Helvetica', sans-serif; letter-spacing: -0.5px; font-weight: 900;">₹49,999 + GST</div>
+ <div id="total-vip" class="text-xs text-gray-500 font-semibold mb-1">(Total: ₹58,999 incl. GST)</div>
+ <p id="duration-vip" class="text-gray-500 mb-6">12 Months</p>
 
  <ul class="text-left space-y-3 mb-8 flex-grow">
  <li class="flex items-center text-gray-700">
@@ -959,7 +959,30 @@
  }
  };
 
- function openPlanModal(planKey) {
+ let currentSelectedPlan = 'silver';
+
+ async function openPlanModal(planKey) {
+ currentSelectedPlan = planKey || 'silver';
+ const token = localStorage.getItem('token') || localStorage.getItem('sb_access_token');
+ const userStr = localStorage.getItem('currentUser') || localStorage.getItem('user');
+ const isLoggedIn = !!(token || userStr);
+
+ if (isLoggedIn) {
+ try {
+ if (window.VMManualPayWidget) {
+ const settings = await VMManualPayWidget.getSettings();
+ if (settings && settings.mode === 'manual') {
+ window.openManualPaymentModal(currentSelectedPlan);
+ return;
+ }
+ }
+ } catch (e) {
+ console.warn('Manual payment check error:', e);
+ }
+ window.location.href = 'billing.html?plan=' + encodeURIComponent(currentSelectedPlan);
+ return;
+ }
+
  const modal = document.getElementById('planActionModal');
  if (!modal) return;
 
@@ -982,12 +1005,43 @@
  }
 
  function redirectToLogin() {
- window.location.href = 'login.html?redirect=' + encodeURIComponent('home.html');
+ const target = 'billing.html?plan=' + encodeURIComponent(currentSelectedPlan);
+ window.location.href = 'login.html?redirect=' + encodeURIComponent(target);
  }
 
  function redirectToRegister() {
- window.location.href = 'register.html?redirect=' + encodeURIComponent('home.html');
+ const target = 'billing.html?plan=' + encodeURIComponent(currentSelectedPlan);
+ window.location.href = 'register.html?redirect=' + encodeURIComponent(target);
  }
+
+ async function loadDynamicPackages() {
+ try {
+ const res = await fetch('/api/packages');
+ if (!res.ok) return;
+ const data = await res.json();
+ const pkgs = data.packages || data;
+ ['silver', 'gold', 'diamond', 'vip'].forEach(key => {
+ const pkg = pkgs[key];
+ if (!pkg) return;
+ const priceEl = document.getElementById('price-' + key);
+ const totalEl = document.getElementById('total-' + key);
+ const durEl = document.getElementById('duration-' + key);
+ if (priceEl && pkg.base_price != null) {
+ priceEl.textContent = '₹' + Number(pkg.base_price).toLocaleString('en-IN') + ' + GST';
+ }
+ if (totalEl) {
+ const total = pkg.total_price != null ? pkg.total_price : Math.round(Number(pkg.base_price) * 1.18);
+ totalEl.textContent = '(Total: ₹' + Number(total).toLocaleString('en-IN') + ' incl. GST)';
+ }
+ if (durEl && pkg.duration_label) {
+ durEl.textContent = pkg.duration_label;
+ }
+ });
+ } catch (e) {
+ console.warn('Could not load dynamic packages:', e);
+ }
+ }
+ window.addEventListener('DOMContentLoaded', loadDynamicPackages);
 
  document.addEventListener('keydown', (event) => {
  if (event.key === 'Escape') {
@@ -1185,6 +1239,7 @@
  }, 3000);
  }
  </script>
+ <script src="manual-payment-widget.js"></script>
  <script src="vevaha-ai-widget.js"></script>
  <script src="premium-member-actions.js"></script>
 <script src="global-search.js"></script>

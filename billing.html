@@ -716,6 +716,7 @@
     <script src="vevaha-ai-widget.js"></script>
     <script src="global-search.js"></script>
     <script src="api-client.js"></script>
+    <script src="manual-payment-widget.js"></script>
     <script src="premium-gate.js"></script>
     <script>
         (function() {
@@ -842,9 +843,21 @@
                 }
             }
 
-            window.choosePlan = function(planKey, price) {
+            window.choosePlan = async function(planKey, price) {
                 currentSelectedPlan = planKey;
                 currentSelectedPrice = price;
+
+                // Check if Manual Payment Mode is active in Admin Panel
+                try {
+                    if (window.VMManualPayWidget) {
+                        const s = await window.VMManualPayWidget.getSettings();
+                        if (s && s.mode === 'manual') {
+                            window.openManualPaymentModal(planKey);
+                            return;
+                        }
+                    }
+                } catch (_) {}
+
                 const plan = PLANS[planKey] || {};
                 document.getElementById('modalPlanName').textContent = plan.label || planKey;
                 document.getElementById('modalPlanPrice').textContent = formatCurrency(price) + ' + GST';
@@ -854,7 +867,7 @@
                 let durationDesc = 'One-time payment';
                 if (planKey === 'silver') {
                     total = 1179;
-                    durationDesc = '1 Month Â· Auto-renews monthly';
+                    durationDesc = '1 Month · Auto-renews monthly';
                 } else if (planKey === 'gold') {
                     total = 2359;
                     durationDesc = '3 Months reach';
@@ -875,6 +888,18 @@
 
             window.proceedToPayment = async function() {
                 if (!currentSelectedPlan) return;
+                
+                // Fallback check for manual payment
+                try {
+                    if (window.VMManualPayWidget) {
+                        const s = await window.VMManualPayWidget.getSettings();
+                        if (s && s.mode === 'manual') {
+                            window.closePlanModal();
+                            window.openManualPaymentModal(currentSelectedPlan);
+                            return;
+                        }
+                    }
+                } catch (_) {}
                 
                 const btn = document.querySelector('#planModal button[onclick="proceedToPayment()"]');
                 const originalText = btn.innerHTML;
