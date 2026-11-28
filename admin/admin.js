@@ -1127,7 +1127,7 @@
         ['Career', [['education', 'Education'], ['job', 'Job'], ['monthly_income', 'Monthly income']]],
         ['Family', [['father', 'Father'], ['mother', 'Mother'], ['siblings', 'Siblings'], ['property_details', 'Property details']]],
         ['Religion & horoscope', [['caste', 'Caste'], ['gotra', 'Gotra'], ['rasi', 'Rasi'], ['star', 'Star'], ['jathagam_url', 'Jathagam link (URL)', 'url']]],
-        ['Contact', [['phone', 'Phone', 'tel'], ['whatsapp', 'WhatsApp', 'tel'], ['address', 'Address', 'textarea']]],
+        ['Contact', [['phone', 'Phone *', 'tel', null, true], ['whatsapp', 'WhatsApp', 'tel'], ['address', 'Address', 'textarea']]],
         ['Other', [['expectations', 'Expectations', 'textarea'], ['others', 'Other notes', 'textarea'], ['add_ref', 'Reference'],
             ['status', 'Show on website', 'select', opts(['active', 'Yes (active)'], ['hidden', 'No (hidden)'])]]]
     ];

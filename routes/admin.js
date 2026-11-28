@@ -566,13 +566,243 @@ router.get('/members/:source/:id', requireAdmin, async (req, res) => {
     }
 });
 
+function allocateMemberId(seriesId) {
+    SERIES_DATA = loadJson('series.json', SERIES_DATA);
+    let s = (SERIES_DATA.series || []).find(x => x.id === seriesId || x.key === seriesId || x.prefix === seriesId);
+    if (!s && seriesId === 'online') s = SERIES_DATA.online;
+    if (!s && seriesId === 'unassigned') s = SERIES_DATA.unassigned;
+    if (!s) s = (SERIES_DATA.series || [])[0] || SERIES_DATA.online;
+
+    if (s && s.next_id) {
+        const nextId = s.next_id;
+        const numPart = parseInt(nextId.replace(/\D/g, ''), 10);
+        const prefix = nextId.replace(/\d+$/, '');
+        s.last_id = nextId;
+        s.next_id = `${prefix}${String(numPart + 1).padStart(nextId.length - prefix.length, '0')}`;
+        s.members = (s.members || 0) + 1;
+        saveJson('series.json', SERIES_DATA);
+        return nextId;
+    }
+
+    const p = s && s.prefix ? s.prefix.replace(/\D/g, '').slice(0, 2) : '10';
+    const randPart = Math.floor(100000 + Math.random() * 900000);
+    const generatedId = `VM${p}${randPart}`;
+    if (s) {
+        s.last_id = generatedId;
+        s.members = (s.members || 0) + 1;
+        saveJson('series.json', SERIES_DATA);
+    }
+    return generatedId;
+}
+
+/**
+ * POST /api/admin/members/:source
+ * Create new member (live or offline)
+ * Validates mandatory mobile and strict uniqueness for mobile & email
+ */
+router.post('/members/:source', requireAdmin, async (req, res) => {
+    try {
+        const { source } = req.params;
+        const rawMobile = req.body.mobile_number || req.body.phone || req.body.mobile;
+        const phone = cleanPhone(rawMobile);
+
+        if (!phone || phone.length < 10) {
+            return res.status(400).json({ error: 'Valid 10-digit mobile number is mandatory' });
+        }
+
+        // Strict Uniqueness Check: Mobile number in profiles
+        const { data: existLiveMobile } = await supabaseAdmin.from('profiles')
+            .select('member_id, full_name')
+            .ilike('mobile_number', `%${phone}%`)
+            .maybeSingle();
+        if (existLiveMobile) {
+            return res.status(409).json({
+                error: `Mobile number ${phone} is already registered to member ${existLiveMobile.full_name} (${existLiveMobile.member_id})`
+            });
+        }
+
+        // Strict Uniqueness Check: Mobile number in offline_members
+        const { data: existOfflineMobile } = await supabaseAdmin.from('offline_members')
+            .select('member_id, full_name')
+            .or(`phone.ilike.%${phone}%,whatsapp.ilike.%${phone}%`)
+            .maybeSingle();
+        if (existOfflineMobile) {
+            return res.status(409).json({
+                error: `Mobile number ${phone} is already associated with offline member ${existOfflineMobile.full_name} (${existOfflineMobile.member_id})`
+            });
+        }
+
+        // Strict Uniqueness Check: Email address in profiles (if provided)
+        const email = (req.body.email_address || req.body.email || '').trim().toLowerCase();
+        if (email && email.includes('@')) {
+            const { data: existLiveEmail } = await supabaseAdmin.from('profiles')
+                .select('member_id, full_name')
+                .eq('email_address', email)
+                .maybeSingle();
+            if (existLiveEmail) {
+                return res.status(409).json({
+                    error: `Email address ${email} is already registered to ${existLiveEmail.full_name} (${existLiveEmail.member_id})`
+                });
+            }
+        }
+
+        const memberId = allocateMemberId(req.body.series_id || req.body.series);
+
+        if (source === 'live') {
+            const accountEmail = (email && email.includes('@')) ? email : `${phone}@vevahamatrimony.phone`;
+            const passwordToSet = (req.body.password && req.body.password.trim()) || '123456';
+
+            // Create Supabase Auth user
+            let authUserId = null;
+            const { data: newAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+                email: accountEmail,
+                password: passwordToSet,
+                email_confirm: true,
+                user_metadata: { full_name: req.body.full_name, mobile: phone }
+            });
+
+            if (authErr) {
+                return res.status(400).json({ error: 'Auth user creation failed: ' + authErr.message });
+            }
+            authUserId = newAuth.user.id;
+
+            const profilePayload = {
+                id: authUserId,
+                member_id: memberId,
+                full_name: req.body.full_name || 'Member',
+                gender: (req.body.gender || 'male').toLowerCase().includes('female') ? 'female' : 'male',
+                mobile_number: phone,
+                email_address: accountEmail.endsWith('.phone') ? '' : accountEmail,
+                date_of_birth: formatDbDate(req.body.date_of_birth),
+                time_of_birth: formatDbTime(req.body.time_of_birth),
+                place_of_birth: req.body.place_of_birth || null,
+                height: req.body.height || null,
+                weight: req.body.weight ? Number(req.body.weight) : null,
+                body_type: req.body.body_type || null,
+                skin_colour: req.body.skin_colour || null,
+                marital_status: req.body.marital_status || 'never-married',
+                number_of_children: req.body.number_of_children ? Number(req.body.number_of_children) : 0,
+                education: req.body.education || null,
+                job_roles: req.body.job_roles || req.body.job || null,
+                annual_income: req.body.annual_income || null,
+                city: req.body.city || null,
+                state: req.body.state || null,
+                caste: req.body.caste || null,
+                subcaste: req.body.subcaste || null,
+                rasi: req.body.rasi || null,
+                star: req.body.star || null,
+                plan_name: req.body.plan_name || 'free',
+                is_verified: req.body.profile_status === 'verified',
+                is_blocked: false,
+                hide_photo: false,
+                profile_status: req.body.profile_status || 'verified',
+                created_at: new Date().toISOString()
+            };
+
+            const { error: insErr } = await supabaseAdmin.from('profiles').insert(profilePayload);
+            if (insErr) {
+                return res.status(500).json({ error: 'Failed to create live profile: ' + insErr.message });
+            }
+
+            // Optional SMS Dispatch on new live member creation
+            sendCredentialsSMS({
+                mobile: phone,
+                memberId: memberId,
+                password: passwordToSet,
+                candidateName: profilePayload.full_name
+            }).catch(e => console.warn('[SMS Dispatch Notice]:', e.message));
+
+            return res.status(201).json({
+                success: true,
+                id: authUserId,
+                member_id: memberId,
+                message: 'Live member created successfully'
+            });
+        } else {
+            // Offline member creation
+            const offlinePayload = {
+                member_id: memberId,
+                full_name: req.body.full_name || 'Offline Member',
+                gender: req.body.gender || 'Male',
+                dob: req.body.dob || null,
+                birth_time: req.body.birth_time || null,
+                birth_place: req.body.birth_place || null,
+                phone: phone,
+                whatsapp: req.body.whatsapp ? cleanPhone(req.body.whatsapp) : null,
+                caste: req.body.caste || null,
+                gotra: req.body.gotra || null,
+                rasi: req.body.rasi || null,
+                star: req.body.star || null,
+                education: req.body.education || null,
+                job: req.body.job || null,
+                monthly_income: req.body.monthly_income || null,
+                father: req.body.father || null,
+                mother: req.body.mother || null,
+                address: req.body.address || null,
+                status: req.body.status || 'active',
+                created_at: new Date().toISOString()
+            };
+
+            const { data: newOff, error: offErr } = await supabaseAdmin.from('offline_members').insert(offlinePayload).select('id').single();
+            if (offErr) {
+                return res.status(500).json({ error: 'Failed to create offline member: ' + offErr.message });
+            }
+
+            return res.status(201).json({
+                success: true,
+                id: newOff.id,
+                member_id: memberId,
+                message: 'Offline member created successfully'
+            });
+        }
+    } catch (err) {
+        console.error('[Create Member Error]:', err);
+        res.status(500).json({ error: 'Failed to create member: ' + err.message });
+    }
+});
+
 /**
  * PUT /api/admin/members/:source/:id
  */
 router.put('/members/:source/:id', requireAdmin, async (req, res) => {
     try {
         const { source, id } = req.params;
-        const updates = req.body;
+        const updates = { ...req.body };
+
+        // Validate mobile if updated
+        const rawMobile = updates.mobile_number || updates.phone || updates.mobile;
+        if (rawMobile !== undefined) {
+            const phone = cleanPhone(rawMobile);
+            if (!phone || phone.length < 10) {
+                return res.status(400).json({ error: 'Valid 10-digit mobile number is mandatory' });
+            }
+            // Check other profiles
+            const { data: existLive } = await supabaseAdmin.from('profiles').select('id, member_id, full_name')
+                .ilike('mobile_number', `%${phone}%`).neq('id', id).maybeSingle();
+            if (existLive) {
+                return res.status(409).json({ error: `Mobile number ${phone} is already used by ${existLive.full_name} (${existLive.member_id})` });
+            }
+            // Check offline_members
+            const { data: existOffline } = await supabaseAdmin.from('offline_members').select('id, member_id, full_name')
+                .or(`phone.ilike.%${phone}%,whatsapp.ilike.%${phone}%`).neq('id', id).maybeSingle();
+            if (existOffline) {
+                return res.status(409).json({ error: `Mobile number ${phone} is already used by offline member ${existOffline.full_name} (${existOffline.member_id})` });
+            }
+            if (source === 'live') updates.mobile_number = phone;
+            else updates.phone = phone;
+        }
+
+        // Validate email if updated
+        const rawEmail = updates.email_address || updates.email;
+        if (rawEmail !== undefined && rawEmail && rawEmail.includes('@')) {
+            const email = rawEmail.trim().toLowerCase();
+            const { data: existEmail } = await supabaseAdmin.from('profiles').select('id, member_id, full_name')
+                .eq('email_address', email).neq('id', id).maybeSingle();
+            if (existEmail) {
+                return res.status(409).json({ error: `Email address ${email} is already used by ${existEmail.full_name} (${existEmail.member_id})` });
+            }
+            if (source === 'live') updates.email_address = email;
+        }
 
         if (source === 'offline') {
             await supabaseAdmin.from('offline_members').update(updates).eq('id', id);
@@ -1821,7 +2051,8 @@ router.post('/offline/provision-login', requireAdmin, async (req, res) => {
         };
 
         await supabaseAdmin.from('profiles').upsert(profilePayload, { onConflict: 'id' });
-        await supabaseAdmin.from('offline_members').update({ status: 'activated' }).eq('id', offlineRecord.id);
+        // Move to online profiles and remove from offline members
+        await supabaseAdmin.from('offline_members').delete().eq('id', offlineRecord.id);
 
         // AUTOMATED MSG91 SMS DISPATCH
         const smsRes = await sendCredentialsSMS({
@@ -1833,7 +2064,7 @@ router.post('/offline/provision-login', requireAdmin, async (req, res) => {
 
         res.json({
             success: true,
-            message: 'Account provisioned successfully',
+            message: 'Account provisioned successfully and moved to online members',
             data: {
                 member_id: profilePayload.member_id,
                 mobile: phone,
@@ -1844,6 +2075,123 @@ router.post('/offline/provision-login', requireAdmin, async (req, res) => {
         });
     } catch (err) {
         console.error('[Provision Error]:', err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * POST /api/admin/offline/provision-all
+ * Provisions online login credentials for ALL offline members,
+ * sends MSG91 credentials SMS, and moves them to profiles (removes from offline_members).
+ */
+router.post('/offline/provision-all', requireAdmin, async (req, res) => {
+    try {
+        const { data: offlineList, error: fetchErr } = await supabaseAdmin.from('offline_members').select('*');
+        if (fetchErr) throw fetchErr;
+
+        if (!offlineList || offlineList.length === 0) {
+            return res.json({ success: true, message: 'No offline members found to provision', processed: 0 });
+        }
+
+        const results = {
+            total: offlineList.length,
+            success: 0,
+            failed: 0,
+            items: []
+        };
+
+        for (const offlineRecord of offlineList) {
+            try {
+                let phone = cleanPhone(offlineRecord.phone || offlineRecord.whatsapp);
+                if (!phone || phone.length < 10) {
+                    results.failed++;
+                    results.items.push({ id: offlineRecord.id, member_id: offlineRecord.member_id, error: 'Invalid or missing phone number' });
+                    continue;
+                }
+
+                const accountEmail = `${phone}@vevahamatrimony.phone`;
+                const passwordToSet = '123456';
+
+                let authUserId = null;
+                const { data: newAuth, error: authErr } = await supabaseAdmin.auth.admin.createUser({
+                    email: accountEmail,
+                    password: passwordToSet,
+                    email_confirm: true,
+                    user_metadata: { full_name: offlineRecord.full_name, mobile: phone }
+                });
+
+                if (authErr) {
+                    const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
+                    const existing = listData?.users?.find(u => (u.email || '').toLowerCase() === accountEmail);
+                    if (existing) {
+                        authUserId = existing.id;
+                        await supabaseAdmin.auth.admin.updateUserById(authUserId, { password: passwordToSet });
+                    } else {
+                        results.failed++;
+                        results.items.push({ id: offlineRecord.id, member_id: offlineRecord.member_id, error: authErr.message });
+                        continue;
+                    }
+                } else {
+                    authUserId = newAuth.user.id;
+                }
+
+                const profilePayload = {
+                    id: authUserId,
+                    member_id: offlineRecord.member_id || ('VM' + Math.floor(10000000 + Math.random() * 90000000)),
+                    full_name: offlineRecord.full_name || 'Member',
+                    gender: (offlineRecord.gender || 'male').toLowerCase().includes('female') ? 'female' : 'male',
+                    mobile_number: phone,
+                    email_address: '',
+                    date_of_birth: formatDbDate(offlineRecord.dob),
+                    time_of_birth: formatDbTime(offlineRecord.birth_time),
+                    place_of_birth: offlineRecord.birth_place || null,
+                    height: offlineRecord.height || null,
+                    education: offlineRecord.education || null,
+                    job_roles: offlineRecord.job || null,
+                    annual_income: offlineRecord.monthly_income || null,
+                    father_name: offlineRecord.father || null,
+                    mother_name: offlineRecord.mother || null,
+                    caste: offlineRecord.caste || null,
+                    gotra: offlineRecord.gotra || null,
+                    rasi: offlineRecord.rasi || null,
+                    star: offlineRecord.star || null,
+                    locality: offlineRecord.address || null,
+                    profile_picture_url: offlineRecord.profile_picture_url || null,
+                    horoscope_file_path: offlineRecord.jathagam_url || null,
+                    plan_name: 'free',
+                    is_verified: true,
+                    is_blocked: false,
+                    hide_photo: false,
+                    profile_status: 'verified',
+                    created_at: new Date().toISOString()
+                };
+
+                await supabaseAdmin.from('profiles').upsert(profilePayload, { onConflict: 'id' });
+                await supabaseAdmin.from('offline_members').delete().eq('id', offlineRecord.id);
+
+                // Send MSG91 credentials SMS
+                await sendCredentialsSMS({
+                    mobile: phone,
+                    memberId: profilePayload.member_id,
+                    password: passwordToSet,
+                    candidateName: offlineRecord.full_name
+                });
+
+                results.success++;
+                results.items.push({ id: offlineRecord.id, member_id: profilePayload.member_id, status: 'provisioned' });
+            } catch (itemErr) {
+                results.failed++;
+                results.items.push({ id: offlineRecord.id, error: itemErr.message });
+            }
+        }
+
+        res.json({
+            success: true,
+            message: `Batch provisioning complete. ${results.success} converted to online live profiles and SMS sent, ${results.failed} failed.`,
+            results
+        });
+    } catch (err) {
+        console.error('[Batch Provision Error]:', err);
         res.status(500).json({ error: err.message });
     }
 });
