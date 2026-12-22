@@ -33,7 +33,7 @@ const {
     detectSchemaColumns,
     getStoragePath
 } = require('../lib/site-registry');
-const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted } = require('../lib/site-isolation');
+const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted, getUserPrivacyMetadata, syncUserPrivacyMetadata } = require('../lib/site-isolation');
 
 // ══════════════════════════════════════════════════════════════
 // DEFAULT TEMPLATES FOR PER-SITE PACKAGES & SERIES
@@ -327,7 +327,7 @@ async function computeSiteSummary(siteKey, schema) {
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
     const monthRevenue = paidRows.filter(p => p.created_at >= startOfMonth).reduce((sum, p) => sum + Number(p.amount || 0), 0);
 
-    const pendingKyc = profList.filter(p => p.hide_photo === true || p.is_verified === false || p.profile_status === 'pending_verification').length;
+    const pendingKyc = profList.filter(p => (p.is_verified === false || p.is_verified === null || p.profile_status === 'pending_verification') && !String(p.profile_status || '').toLowerCase().includes('rejected')).length;
     const paidSubs = profList.filter(p => (p.plan_name && p.plan_name !== 'free') || p.membership_status === 'active').length;
     const blockedCount = profList.filter(p => p.is_blocked === true).length;
     const todayReg = profList.filter(p => p.created_at >= startOfToday).length;
@@ -1061,15 +1061,25 @@ router.post('/members/:source/:id/action', requireAdmin, async (req, res) => {
             } else if (action === 'show') {
                 await db.from('profiles').update({ profile_visibility: 'public' }).eq('id', id);
             } else if (action === 'verify') {
-                await db.from('profiles').update({ is_verified: true, hide_photo: false, hide_horoscope: false, profile_status: 'verified' }).eq('id', id);
+                const privacyMeta = await getUserPrivacyMetadata(db, id);
+                await syncUserPrivacyMetadata(db, id, { photo_verified: true, horoscope_verified: true });
+                await db.from('profiles').update({
+                    is_verified: true,
+                    hide_photo: !!privacyMeta.user_hide_photo,
+                    hide_horoscope: !!privacyMeta.user_hide_horoscope,
+                    profile_status: 'verified'
+                }).eq('id', id);
             } else if (action === 'unverify') {
-                await db.from('profiles').update({ is_verified: false, profile_status: 'pending_verification' }).eq('id', id);
+                await syncUserPrivacyMetadata(db, id, { photo_verified: false, horoscope_verified: false });
+                await db.from('profiles').update({ is_verified: false, hide_photo: true, hide_horoscope: true, profile_status: 'pending_verification' }).eq('id', id);
             } else if (action === 'set_kyc') {
                 const isV = status === 'verified';
+                const privacyMeta = await getUserPrivacyMetadata(db, id);
+                await syncUserPrivacyMetadata(db, id, { photo_verified: isV, horoscope_verified: isV });
                 await db.from('profiles').update({
                     is_verified: isV,
-                    hide_photo: !isV,
-                    hide_horoscope: !isV,
+                    hide_photo: isV ? !!privacyMeta.user_hide_photo : true,
+                    hide_horoscope: isV ? !!privacyMeta.user_hide_horoscope : true,
                     profile_status: status || 'pending_verification'
                 }).eq('id', id);
             } else if (action === 'finalize_divorce') {
@@ -1237,11 +1247,16 @@ router.get('/kyc', requireAdmin, async (req, res) => {
         const statusTab = req.query.status || 'pending';
         const search = (req.query.search || '').trim().toLowerCase();
 
-        let pQ = db.from('profiles').select('id', { count: 'exact', head: true }).or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
+        let pQ = db.from('profiles').select('id', { count: 'exact', head: true })
+            .or('is_verified.eq.false,is_verified.is.null,profile_status.eq.pending_verification')
+            .not('profile_status', 'ilike', '%rejected%');
         pQ = applyAdminSiteScope(pQ, schema, siteKey, 'profiles', allowedSites);
         const { count: pendingCount } = await pQ;
 
-        let vQ = db.from('profiles').select('id', { count: 'exact', head: true }).eq('is_verified', true).eq('hide_photo', false);
+        let vQ = db.from('profiles').select('id', { count: 'exact', head: true })
+            .eq('is_verified', true)
+            .not('profile_status', 'eq', 'pending_verification')
+            .not('profile_status', 'ilike', '%rejected%');
         vQ = applyAdminSiteScope(vQ, schema, siteKey, 'profiles', allowedSites);
         const { count: verifiedCount } = await vQ;
 
@@ -1253,11 +1268,14 @@ router.get('/kyc', requireAdmin, async (req, res) => {
         q = applyAdminSiteScope(q, schema, siteKey, 'profiles', allowedSites);
 
         if (statusTab === 'verified') {
-            q = q.eq('is_verified', true).eq('hide_photo', false);
+            q = q.eq('is_verified', true)
+                .not('profile_status', 'eq', 'pending_verification')
+                .not('profile_status', 'ilike', '%rejected%');
         } else if (statusTab === 'rejected') {
             q = q.or('profile_status.ilike.%rejected%');
         } else if (statusTab !== 'all') {
-            q = q.or('hide_photo.eq.true,is_verified.eq.false,profile_status.eq.pending_verification');
+            q = q.or('is_verified.eq.false,is_verified.is.null,profile_status.eq.pending_verification')
+                .not('profile_status', 'ilike', '%rejected%');
         }
 
         if (search) {
@@ -1271,11 +1289,16 @@ router.get('/kyc', requireAdmin, async (req, res) => {
         const items = [];
         for (const m of (members || [])) {
             const sk = detectProfileSiteKey(m);
+            const privacyMeta = await getUserPrivacyMetadata(db, m.id);
+            const isRejected = m.profile_status?.startsWith('rejected') || m.profile_status?.startsWith('photo_rejected') || m.profile_status?.startsWith('horoscope_rejected');
+            const isKycApproved = m.is_verified === true && m.profile_status !== 'pending_verification' && !isRejected;
+            const photoVerified = privacyMeta.photo_verified === true || (isKycApproved && !m.hide_photo);
+            const horoVerified = privacyMeta.horoscope_verified === true || (isKycApproved && !m.hide_horoscope);
             const docs = [];
             if (m.profile_picture_url) {
                 docs.push({
                     key: 'photo', label: 'Profile Photo', url: m.profile_picture_url, number: null, check_type: 'photo_ocr',
-                    review: m.profile_status?.startsWith('photo_rejected') ? { state: 'invalid', note: m.profile_status } : (m.hide_photo ? null : { state: 'valid' }),
+                    review: m.profile_status?.startsWith('photo_rejected') ? { state: 'invalid', note: m.profile_status } : (photoVerified ? { state: 'valid' } : null),
                     last_check: null
                 });
             }
@@ -1284,7 +1307,9 @@ router.get('/kyc', requireAdmin, async (req, res) => {
                 docs.push({
                     key: 'horoscope', label: 'Horoscope / Jathagam',
                     url: await getSignedDocumentUrl(db, 'horoscopes', hPath),
-                    number: null, check_type: 'horoscope_ocr', review: null, last_check: null
+                    number: null, check_type: 'horoscope_ocr',
+                    review: m.profile_status?.startsWith('horoscope_rejected') ? { state: 'invalid', note: m.profile_status } : (horoVerified ? { state: 'valid' } : null),
+                    last_check: null
                 });
             }
             if (m.aadhaar_path || m.aadhaar_number) {
@@ -1350,9 +1375,13 @@ router.get('/kyc', requireAdmin, async (req, res) => {
                 divorce_date: m.divorce_date || null,
                 divorce_ongoing_restricted: isOngoingDivorceRestricted(m),
                 photo: m.profile_picture_url || null,
+                user_hide_photo: !!privacyMeta.user_hide_photo,
+                user_hide_horoscope: !!privacyMeta.user_hide_horoscope,
+                photo_verified: photoVerified,
+                horoscope_verified: horoVerified,
                 created_at: m.created_at,
-                kyc_status: m.profile_status?.startsWith('rejected') || m.profile_status?.startsWith('photo_rejected') ? 'rejected' : (m.is_verified && !m.hide_photo ? 'verified' : 'pending'),
-                reason: m.profile_status?.startsWith('rejected') || m.profile_status?.startsWith('photo_rejected') ? m.profile_status.replace(/^(rejected|photo_rejected):\s*/i, '') : null,
+                kyc_status: isRejected ? 'rejected' : (isKycApproved ? 'verified' : 'pending'),
+                reason: isRejected ? m.profile_status.replace(/^(rejected|photo_rejected|horoscope_rejected):\s*/i, '') : null,
                 decided_by: null,
                 decided_at: null,
                 history: [],
@@ -1425,8 +1454,39 @@ router.post('/kyc-review/:kid/document', requireAdmin, async (req, res) => {
         if (!ctx) return;
         const { kid } = req.params;
         const { key, state, note } = req.body;
-        if (state === 'invalid') {
-            await ctx.db.from('profiles').update({
+        const db = ctx.db;
+        const privacyMeta = await getUserPrivacyMetadata(db, kid);
+
+        if (key === 'photo') {
+            if (state === 'valid') {
+                await syncUserPrivacyMetadata(db, kid, { photo_verified: true });
+                await db.from('profiles').update({ hide_photo: !!privacyMeta.user_hide_photo }).eq('id', kid);
+            } else if (state === 'invalid') {
+                await syncUserPrivacyMetadata(db, kid, { photo_verified: false });
+                await db.from('profiles').update({
+                    hide_photo: true,
+                    profile_status: `photo_rejected: ${note || 'Invalid photo'}`
+                }).eq('id', kid);
+            } else if (state === 'clear') {
+                await syncUserPrivacyMetadata(db, kid, { photo_verified: false });
+                await db.from('profiles').update({ hide_photo: true, profile_status: 'pending_verification' }).eq('id', kid);
+            }
+        } else if (key === 'horoscope') {
+            if (state === 'valid') {
+                await syncUserPrivacyMetadata(db, kid, { horoscope_verified: true });
+                await db.from('profiles').update({ hide_horoscope: !!privacyMeta.user_hide_horoscope }).eq('id', kid);
+            } else if (state === 'invalid') {
+                await syncUserPrivacyMetadata(db, kid, { horoscope_verified: false });
+                await db.from('profiles').update({
+                    hide_horoscope: true,
+                    profile_status: `horoscope_rejected: ${note || 'Invalid jathagam / horoscope'}`
+                }).eq('id', kid);
+            } else if (state === 'clear') {
+                await syncUserPrivacyMetadata(db, kid, { horoscope_verified: false });
+                await db.from('profiles').update({ hide_horoscope: true, profile_status: 'pending_verification' }).eq('id', kid);
+            }
+        } else if (state === 'invalid') {
+            await db.from('profiles').update({
                 hide_photo: true,
                 profile_status: `photo_rejected: ${note || 'Invalid document'}`
             }).eq('id', kid);
@@ -1446,11 +1506,13 @@ router.post('/kyc/:id/approve', requireAdmin, async (req, res) => {
         const schema = await detectSchemaColumns(db);
         const { data: prof } = await db.from('profiles').select('id, member_id, site_key, marital_status').eq('id', id).maybeSingle();
         const sk = detectProfileSiteKey(prof);
+        const privacyMeta = await getUserPrivacyMetadata(db, id);
+        await syncUserPrivacyMetadata(db, id, { photo_verified: true, horoscope_verified: true });
 
         const updatePayload = {
             is_verified: true,
-            hide_photo: false,
-            hide_horoscope: false,
+            hide_photo: !!privacyMeta.user_hide_photo,
+            hide_horoscope: !!privacyMeta.user_hide_horoscope,
             profile_status: 'verified'
         };
         if (sk === 'remarriage' && prof?.marital_status && /divorced/i.test(prof.marital_status) && !/ongoing/i.test(prof.marital_status)) {
@@ -1461,7 +1523,7 @@ router.post('/kyc/:id/approve', requireAdmin, async (req, res) => {
         }
         await db.from('profiles').update(updatePayload).eq('id', id);
         recordAudit({ admin: req.adminUser, site: sk, action: 'kyc_approved', member_id: prof?.member_id || id });
-        res.json({ success: true, message: 'KYC approved and media unhidden' });
+        res.json({ success: true, message: 'KYC approved while preserving member privacy settings' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1477,12 +1539,15 @@ router.post('/kyc/:id/finalize-divorce', requireAdmin, async (req, res) => {
         const { data: prof } = await db.from('profiles').select('id, member_id, site_key').eq('id', id).maybeSingle();
         if (!prof) return res.status(404).json({ error: 'Member not found' });
 
+        const privacyMeta = await getUserPrivacyMetadata(db, id);
+        await syncUserPrivacyMetadata(db, id, { photo_verified: true, horoscope_verified: true });
         const upd = sanitizeProfilePayloadForSchema({
             marital_status: 'Divorced',
             divorce_ongoing_restricted: false,
             remarriage_verified_finalized: true,
             is_verified: true,
-            hide_photo: false,
+            hide_photo: !!privacyMeta.user_hide_photo,
+            hide_horoscope: !!privacyMeta.user_hide_horoscope,
             profile_status: 'verified'
         }, schema);
         await db.from('profiles').update(upd).eq('id', id);

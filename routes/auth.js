@@ -9,7 +9,8 @@ const {
     detectSchemaColumns,
     profileBelongsToSite,
     generateSiteMemberId,
-    sanitizeProfilePayloadForSchema
+    sanitizeProfilePayloadForSchema,
+    syncUserPrivacyMetadata
 } = require('../lib/site-isolation');
 const siteConfig = require('../config/site');
 
@@ -743,6 +744,18 @@ router.post('/register', async (req, res) => {
                 profileInsert.aadhaar_number = docNumber;
             }
         }
+
+        // Preserve user's explicit hide preferences separately from admin verification gate
+        const userHidePhoto = !!profileInsert.hide_photo;
+        const userHideHoroscope = !!profileInsert.hide_horoscope;
+        profileInsert.hide_photo = true;
+        profileInsert.hide_horoscope = true;
+        await syncUserPrivacyMetadata(supabaseAdmin, userId, {
+            user_hide_photo: userHidePhoto,
+            user_hide_horoscope: userHideHoroscope,
+            photo_verified: false,
+            horoscope_verified: false
+        });
 
         // 2. Insert profile row — admin client bypasses RLS
         profileInsert = sanitizeProfilePayloadForSchema(profileInsert, schema);

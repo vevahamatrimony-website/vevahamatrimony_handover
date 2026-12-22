@@ -2,6 +2,7 @@ const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const limits = require('../middleware/limits');
+const { applyMediaPrivacyForViewer } = require('../lib/site-isolation');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -373,7 +374,7 @@ router.get('/pending', requireAuth, async (req, res) => {
         const { data: senders, error: profErr } = await withTimeout(
             supabaseAdmin
                 .from('profiles')
-                .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, hide_photo')
+                .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, hide_photo, is_verified, profile_status')
                 .in('id', senderIds),
             TIMEOUT_MS.QUERY,
             'getSenderProfiles'
@@ -382,9 +383,12 @@ router.get('/pending', requireAuth, async (req, res) => {
         if (profErr) throw profErr;
 
         const result = requests.map(r => {
-            const sender = (senders || []).find(s => s.id === r.sender_id) || null;
-            if (sender && sender.date_of_birth) {
-                sender.age = Math.floor((Date.now() - new Date(sender.date_of_birth)) / (31557600000));
+            let sender = (senders || []).find(s => s.id === r.sender_id) || null;
+            if (sender) {
+                if (sender.date_of_birth) {
+                    sender.age = Math.floor((Date.now() - new Date(sender.date_of_birth)) / (31557600000));
+                }
+                sender = applyMediaPrivacyForViewer(sender, userId);
             }
             return { ...r, sender };
         });
@@ -431,7 +435,7 @@ router.get('/declined', requireAuth, async (req, res) => {
             const { data, error: profErr } = await withTimeout(
                 supabaseAdmin
                     .from('profiles')
-                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, state, religion, caste, education, job_roles, plan_name, hide_photo')
+                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, state, religion, caste, education, job_roles, plan_name, hide_photo, is_verified, profile_status')
                     .in('id', otherIds),
                 TIMEOUT_MS.QUERY,
                 'getDeclinedOtherProfiles'
@@ -441,9 +445,12 @@ router.get('/declined', requireAuth, async (req, res) => {
         }
 
         const regularResult = (requests || []).map(r => {
-            const otherUser = profiles.find(p => p.id === (r.sender_id === userId ? r.receiver_id : r.sender_id)) || null;
-            if (otherUser && otherUser.date_of_birth) {
-                otherUser.age = Math.floor((Date.now() - new Date(otherUser.date_of_birth)) / 31557600000);
+            let otherUser = profiles.find(p => p.id === (r.sender_id === userId ? r.receiver_id : r.sender_id)) || null;
+            if (otherUser) {
+                if (otherUser.date_of_birth) {
+                    otherUser.age = Math.floor((Date.now() - new Date(otherUser.date_of_birth)) / 31557600000);
+                }
+                otherUser = applyMediaPrivacyForViewer(otherUser, userId);
             }
             return {
                 ...r,
@@ -511,7 +518,7 @@ router.get('/sent', requireAuth, async (req, res) => {
             const { data, error: profErr } = await withTimeout(
                 supabaseAdmin
                     .from('profiles')
-                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, state, religion, caste, education, job_roles, plan_name, hide_photo')
+                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, state, religion, caste, education, job_roles, plan_name, hide_photo, is_verified, profile_status')
                     .in('id', dbReceiverIds),
                 TIMEOUT_MS.QUERY,
                 'getReceiverProfiles'
@@ -521,10 +528,11 @@ router.get('/sent', requireAuth, async (req, res) => {
         }
 
         const regularResult = (requests || []).map(r => {
-            const receiver = receivers.find(s => s.id === r.receiver_id) || null;
+            let receiver = receivers.find(s => s.id === r.receiver_id) || null;
             if (receiver) {
                 receiver.age = receiver.date_of_birth ? Math.floor((Date.now() - new Date(receiver.date_of_birth)) / 31557600000) : null;
                 receiver.match_percentage = calculateMatchScore(userProfile, receiver);
+                receiver = applyMediaPrivacyForViewer(receiver, req.userId);
             }
             return { ...r, receiver };
         });
@@ -717,7 +725,7 @@ router.get('/connections', requireAuth, async (req, res) => {
             const { data, error: profErr } = await withTimeout(
                 supabaseAdmin
                     .from('profiles')
-                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, education, last_seen, is_manually_online, is_managed, hide_photo, mobile_number')
+                    .select('id, member_id, full_name, profile_picture_url, date_of_birth, city, education, last_seen, is_manually_online, is_managed, hide_photo, mobile_number, is_verified, profile_status')
                     .in('id', otherUserIds),
                 TIMEOUT_MS.QUERY,
                 'getConnectionProfiles'
@@ -728,9 +736,12 @@ router.get('/connections', requireAuth, async (req, res) => {
 
         const regularResult = (connections || []).map(r => {
             const otherId = r.sender_id === req.userId ? r.receiver_id : r.sender_id;
-            const user = profiles.find(p => p.id === otherId) || null;
-            if (user && user.date_of_birth) {
-                user.age = Math.floor((Date.now() - new Date(user.date_of_birth)) / 31557600000);
+            let user = profiles.find(p => p.id === otherId) || null;
+            if (user) {
+                if (user.date_of_birth) {
+                    user.age = Math.floor((Date.now() - new Date(user.date_of_birth)) / 31557600000);
+                }
+                user = applyMediaPrivacyForViewer(user, req.userId);
             }
             return { ...r, user };
         });

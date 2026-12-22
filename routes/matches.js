@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
-const { detectSchemaColumns, applySiteFilter } = require('../lib/site-isolation');
+const { detectSchemaColumns, applySiteFilter, applyMediaPrivacyForViewer } = require('../lib/site-isolation');
 const siteConfig = require('../config/site');
 
 // Timeout constants
@@ -127,8 +127,8 @@ router.get('/recommended', requireAuth, async (req, res) => {
                 education, employment_status, annual_income, job_roles,
                 city, state, native_place,
                 rasi, star, family_type,
-                profile_picture_url, profile_status, plan_name,
-                about_myself, created_at, hide_photo
+                profile_picture_url, profile_status, is_verified, plan_name,
+                about_myself, created_at, hide_photo, hide_horoscope
             `, { count: 'exact' })
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
@@ -201,11 +201,11 @@ router.get('/recommended', requireAuth, async (req, res) => {
                 ? Math.floor((Date.now() - new Date(p.date_of_birth)) / 31557600000)
                 : null;
             
-            return {
+            return applyMediaPrivacyForViewer({
                 ...p,
                 age: ageComp,
                 match_percentage: calculateMatchScore(user, p)
-            };
+            }, req.userId);
         });
 
         res.json({
@@ -290,8 +290,8 @@ router.get('/preferred', requireAuth, async (req, res) => {
                 education, employment_status, annual_income, job_roles,
                 city, state, native_place,
                 rasi, star, family_type,
-                profile_picture_url, profile_status, plan_name,
-                about_myself, created_at, hide_photo
+                profile_picture_url, profile_status, is_verified, plan_name,
+                about_myself, created_at, hide_photo, hide_horoscope
             `)
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
@@ -393,11 +393,11 @@ router.get('/preferred', requireAuth, async (req, res) => {
             const ageComp = p.date_of_birth
                 ? Math.floor((Date.now() - new Date(p.date_of_birth)) / 31557600000)
                 : null;
-            return {
+            return applyMediaPrivacyForViewer({
                 ...p,
                 age: ageComp,
                 match_percentage: calculateMatchScore(user, p)
-            };
+            }, req.userId);
         });
 
         res.json({
@@ -457,8 +457,8 @@ router.get('/', requireAuth, async (req, res) => {
                 education, employment_status, annual_income, job_roles,
                 city, state, native_place,
                 rasi, star, family_type,
-                profile_picture_url, profile_status, plan_name,
-                about_myself, created_at, hide_photo
+                profile_picture_url, profile_status, is_verified, plan_name,
+                about_myself, created_at, hide_photo, hide_horoscope
             `, { count: 'exact' })
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
@@ -531,11 +531,11 @@ router.get('/', requireAuth, async (req, res) => {
                 ? Math.floor((Date.now() - new Date(p.date_of_birth)) / 31557600000)
                 : null;
             
-            return {
+            return applyMediaPrivacyForViewer({
                 ...p,
                 age: ageComp,
                 match_percentage: user ? calculateMatchScore(user, p) : 0
-            };
+            }, req.userId);
         });
 
         // Combine both sets — offline members first
@@ -574,7 +574,7 @@ router.get('/search', requireAuth, async (req, res) => {
         const searchQ = applySiteFilter(
             supabaseAdmin
                 .from('profiles')
-                .select('id, member_id, full_name, gender, date_of_birth, city, state, religion, caste, education, job_roles, profile_picture_url, plan_name, hide_photo', { count: 'exact' })
+                .select('id, member_id, full_name, gender, date_of_birth, city, state, religion, caste, education, job_roles, profile_picture_url, plan_name, hide_photo, hide_horoscope, is_verified, profile_status', { count: 'exact' })
                 .eq('is_blocked', false)
                 .eq('profile_visibility', 'public')
                 .neq('id', req.userId)
@@ -594,7 +594,7 @@ router.get('/search', requireAuth, async (req, res) => {
         if (error) throw error;
 
         res.json({
-            profiles: data || [],
+            profiles: (data || []).map(p => applyMediaPrivacyForViewer(p, req.userId)),
             query: q,
             pagination: { total: count || 0, page: parseInt(page), limit: parseInt(limit) }
         });

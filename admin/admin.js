@@ -2381,6 +2381,8 @@
                   <div class="person">${avatar(k.photo, k.full_name)}<div><b>${esc(k.full_name)}</b><small>${[k.member_id, k.gender && titleCase(k.gender), k.age && k.age + ' yrs'].filter(Boolean).map(esc).join(' · ')}</small></div></div>
                   ${siteBadge(k.site_key || 'vevaha')}
                   ${kycBadge(k.kyc_status)}
+                  ${k.user_hide_photo ? '<span class="badge b-gray" title="Member opted to hide profile photo from other users"><i class="fas fa-eye-slash"></i> Photo Hidden by Member</span>' : ''}
+                  ${k.user_hide_horoscope ? '<span class="badge b-gray" title="Member opted to hide Jathagam/Horoscope from other users"><i class="fas fa-lock"></i> Jathagam Hidden by Member</span>' : ''}
                   ${k.divorce_ongoing_restricted ? '<span class="badge b-red"><i class="fas fa-gavel"></i> Divorce Ongoing</span>' : ''}
                   <button class="btn btn-sm" data-open="live:${esc(k.id)}"><i class="fas fa-eye"></i> Full profile</button>
                   ${k.divorce_ongoing_restricted ? '<button class="btn btn-sm btn-primary" data-kyc-act="finalize-divorce" title="Mark divorce finalized &amp; unlock matchmaking"><i class="fas fa-gavel"></i> Finalize Divorce</button>' : ''}

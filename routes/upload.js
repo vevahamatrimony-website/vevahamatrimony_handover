@@ -4,6 +4,7 @@ const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const { uploadPhoto, uploadDocument, uploadHoroscope, handleMulterError } = require('../middleware/multer');
 const { scanImageForPhoneNumber, rejectIfImageContainsPhone } = require('../lib/image-phone-detector');
+const { syncUserPrivacyMetadata } = require('../lib/site-isolation');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -97,7 +98,10 @@ router.post('/photo', requireAuth, handleMulterError(uploadPhoto), async (req, r
             .from('profile-pictures')
             .getPublicUrl(filePath);
 
-        // Update profile row: hide_photo = true, photo_approved = false until Admin review
+        // Mark photo unverified until Admin reviews (preserving user_hide_photo preference in metadata)
+        await syncUserPrivacyMetadata(supabaseAdmin, req.userId, { photo_verified: false });
+
+        // Update profile row: hide_photo = true until Admin review
         await withTimeout(
             supabaseAdmin
                 .from('profiles')
@@ -194,6 +198,8 @@ router.post('/horoscope', requireAuth, handleMulterError(uploadHoroscope), async
         const filePath = `${memberId}/horoscope${ext}`;
 
         await uploadToSupabase('horoscopes', filePath, req.file.buffer, req.file.mimetype);
+
+        await syncUserPrivacyMetadata(supabaseAdmin, req.userId, { horoscope_verified: false });
 
         await withTimeout(
             supabaseAdmin
