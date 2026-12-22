@@ -7,6 +7,8 @@ const crypto = require('crypto');
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const { uploadPhoto, handleMulterError } = require('../middleware/multer');
+const { detectSchemaColumns } = require('../lib/site-isolation');
+const siteConfig = require('../config/site');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -298,7 +300,8 @@ router.post('/create-order', requireAuth, async (req, res) => {
                         user_id: req.userId,
                         member_id: profile?.member_id,
                         plan: 'silver',
-                        email: profile?.email_address
+                        email: profile?.email_address,
+                        site_key: siteConfig.siteKey
                     }
                 }),
                 TIMEOUT_MS.RAZORPAY,
@@ -306,17 +309,20 @@ router.post('/create-order', requireAuth, async (req, res) => {
             );
 
             // Save pending payment record (using subscription.id in place of order_id)
+            const schemaSub = await detectSchemaColumns(supabaseAdmin);
+            const subPayRow = {
+                user_id: req.userId,
+                razorpay_order_id: subscription.id,
+                plan_name: plan,
+                amount: amount / 100, // store in INR
+                currency,
+                status: 'created'
+            };
+            if (schemaSub.hasSiteKey) subPayRow.site_key = siteConfig.siteKey;
             await withTimeout(
                 supabaseAdmin
                     .from('payments')
-                    .insert({
-                        user_id: req.userId,
-                        razorpay_order_id: subscription.id,
-                        plan_name: plan,
-                        amount: amount / 100, // store in INR
-                        currency,
-                        status: 'created'
-                    }),
+                    .insert(subPayRow),
                 TIMEOUT_MS.QUERY,
                 'insertPaymentRecord'
             );
@@ -341,7 +347,8 @@ router.post('/create-order', requireAuth, async (req, res) => {
                         user_id: req.userId,
                         member_id: profile?.member_id,
                         plan,
-                        email: profile?.email_address
+                        email: profile?.email_address,
+                        site_key: siteConfig.siteKey
                     }
                 }),
                 TIMEOUT_MS.RAZORPAY,
@@ -349,17 +356,20 @@ router.post('/create-order', requireAuth, async (req, res) => {
             );
 
             // Save pending payment record
+            const schemaOrd = await detectSchemaColumns(supabaseAdmin);
+            const ordPayRow = {
+                user_id: req.userId,
+                razorpay_order_id: order.id,
+                plan_name: plan,
+                amount: amount / 100, // store in INR
+                currency,
+                status: 'created'
+            };
+            if (schemaOrd.hasSiteKey) ordPayRow.site_key = siteConfig.siteKey;
             await withTimeout(
                 supabaseAdmin
                     .from('payments')
-                    .insert({
-                        user_id: req.userId,
-                        razorpay_order_id: order.id,
-                        plan_name: plan,
-                        amount: amount / 100, // store in INR
-                        currency,
-                        status: 'created'
-                    }),
+                    .insert(ordPayRow),
                 TIMEOUT_MS.QUERY,
                 'insertPaymentRecord'
             );
@@ -512,6 +522,9 @@ router.post('/razorpay-webhook', async (req, res) => {
             
             // Extract user id from notes (attached during create)
             const notes = subscriptionInfo.notes || {};
+            if (notes.site_key && notes.site_key !== siteConfig.siteKey) {
+                return res.status(200).send('ok');
+            }
             const userId = notes.user_id;
 
             if (userId) {
@@ -530,18 +543,21 @@ router.post('/razorpay-webhook', async (req, res) => {
                     .eq('id', userId);
                 
                 // Track this invisible payment
+                const schemaWh = await detectSchemaColumns(supabaseAdmin);
+                const whPayRow = {
+                    user_id: userId,
+                    razorpay_order_id: subId,
+                    razorpay_payment_id: payload.payload.payment?.entity?.id || 'auto-renewal',
+                    plan_name: 'silver',
+                    amount: payload.payload.payment?.entity?.amount / 100,
+                    currency: 'INR',
+                    status: 'paid',
+                    method: 'auto-renewal'
+                };
+                if (schemaWh.hasSiteKey) whPayRow.site_key = notes.site_key || siteConfig.siteKey;
                 await supabaseAdmin
                     .from('payments')
-                    .insert({
-                        user_id: userId,
-                        razorpay_order_id: subId, 
-                        razorpay_payment_id: payload.payload.payment?.entity?.id || 'auto-renewal',
-                        plan_name: 'silver',
-                        amount: payload.payload.payment?.entity?.amount / 100,
-                        currency: 'INR',
-                        status: 'paid',
-                        method: 'auto-renewal'
-                    });
+                    .insert(whPayRow);
                 
                 console.log(`[Webhook] Success: Auto-renewed Silver plan for user ${userId}. Valid until ${newExpiryDate.toISOString()}`);
             }
