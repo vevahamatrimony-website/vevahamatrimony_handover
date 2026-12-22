@@ -12,7 +12,7 @@ const {
     generateAdminToken,
     ALL_SITE_KEYS
 } = require('../middleware/adminAuth');
-const { uploadPhoto, uploadDocument, handleMulterError } = require('../middleware/multer');
+const { uploadPhoto, uploadQr, uploadDocument, handleMulterError } = require('../middleware/multer');
 const { scanImageForPhoneNumber } = require('../lib/image-phone-detector');
 const { sendCredentialsSMS } = require('../lib/msg91');
 const {
@@ -1941,18 +1941,24 @@ router.put('/manual-payments/settings', requireSiteOwner, (req, res) => {
     res.json(next);
 });
 
-router.post('/manual-payments/qr', requireSiteOwner, handleMulterError(uploadPhoto), async (req, res) => {
+router.post('/manual-payments/qr', requireSiteOwner, handleMulterError(uploadQr), async (req, res) => {
     try {
         const ctx = resolveSiteContext(req, res);
         if (!ctx) return;
-        if (!req.file) return res.status(400).json({ error: 'No QR image uploaded' });
-        const filePath = getStoragePath('settings', `qr_${Date.now()}.png`, ctx.effectiveSite);
-        await ctx.db.storage.from('profile-pictures').upload(filePath, req.file.buffer, { contentType: req.file.mimetype, upsert: true });
+        const file = req.file || (req.files && (req.files.qr?.[0] || req.files.photo?.[0]));
+        if (!file) return res.status(400).json({ error: 'No QR image uploaded' });
+        const ext = path.extname(file.originalname || '').toLowerCase() || '.png';
+        const filePath = getStoragePath('settings', `qr_${Date.now()}${ext}`, ctx.effectiveSite);
+        const { error: upErr } = await ctx.db.storage.from('profile-pictures').upload(filePath, file.buffer, { contentType: file.mimetype, upsert: true });
+        if (upErr) throw upErr;
         const { data } = ctx.db.storage.from('profile-pictures').getPublicUrl(filePath);
 
         const cur = loadSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', defaultManualPaySettings(ctx.effectiveSite));
         cur.qr_url = data.publicUrl;
+        cur.updated_at = new Date().toISOString();
+        cur.updated_by = req.adminUser.name || req.adminUser.email;
         saveSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', cur);
+        recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: 'manual_pay_qr_updated' });
         res.json(cur);
     } catch (err) {
         res.status(500).json({ error: err.message });

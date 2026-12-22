@@ -18,6 +18,13 @@ const uploadPhoto = multer({
     fileFilter: fileFilter(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
 }).single('photo');
 
+// Payment QR images — accepts 'qr' (manual-pay UI) or 'photo'
+const uploadQr = multer({
+    storage,
+    limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+    fileFilter: fileFilter(['image/jpeg', 'image/jpg', 'image/png', 'image/webp'])
+}).fields([{ name: 'qr', maxCount: 1 }, { name: 'photo', maxCount: 1 }]);
+
 // Documents — any format allowed per spec
 const uploadDocument = multer({
     storage,
@@ -45,4 +52,4 @@ function handleMulterError(upload) {
     };
 }
 
-module.exports = { uploadPhoto, uploadDocument, uploadHoroscope, handleMulterError };
+module.exports = { uploadPhoto, uploadQr, uploadDocument, uploadHoroscope, handleMulterError };
