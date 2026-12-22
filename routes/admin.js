@@ -1579,7 +1579,7 @@ router.post('/credentials/:id/reset', requireAdmin, async (req, res) => {
 
         try { await ctx.db.auth.admin.updateUserById(id, { password: newPassword }); } catch (_) {}
 
-        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: newPassword, candidateName: member.full_name });
+        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: newPassword, candidateName: member.full_name, siteUrl: SITES[sk]?.domain });
         recordAudit({ admin: req.adminUser, site: sk, action: 'credentials_reset', member_id: member.member_id });
 
         res.json({ success: true, password: newPassword, sms_dispatched: smsRes.success, sms_message: smsRes.message || smsRes.error, mobile: phone });
@@ -1596,8 +1596,10 @@ router.post('/credentials/:id/send-sms', requireAdmin, async (req, res) => {
         if (!member) return res.status(404).json({ error: 'Member not found' });
 
         const phone = cleanPhone(member.mobile_number);
-        const tempPw = req.body.password || `Vevaha@${Math.floor(1000 + Math.random() * 9000)}`;
-        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: tempPw, candidateName: member.full_name });
+        const sk = detectProfileSiteKey(member);
+        const prefixWord = sk === 'vishvakarma' ? 'Vishvakarma' : (sk === 'remarriage' ? 'Remarriage' : 'Vevaha');
+        const tempPw = req.body.password || `${prefixWord}@${Math.floor(1000 + Math.random() * 9000)}`;
+        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: tempPw, candidateName: member.full_name, siteUrl: SITES[sk]?.domain });
         res.json(smsRes);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -2676,7 +2678,7 @@ router.post('/offline/provision-login', requireAdmin, async (req, res) => {
         await ctx.db.from('profiles').upsert(profilePayload, { onConflict: 'id' });
         await ctx.db.from('offline_members').delete().eq('id', offlineRecord.id);
 
-        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: profilePayload.member_id, password: passwordToSet, candidateName: offlineRecord.full_name });
+        const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: profilePayload.member_id, password: passwordToSet, candidateName: offlineRecord.full_name, siteUrl: SITES[sk]?.domain });
         recordAudit({ admin: req.adminUser, site: sk, action: 'offline_provisioned', member_id: profilePayload.member_id });
 
         res.json({
