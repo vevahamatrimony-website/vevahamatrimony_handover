@@ -1755,8 +1755,7 @@ window.handleDocumentFileUpload = function(e) {
  if (!nextBtn) return;
 
  // Step 2 is valid if isIdentityVerified is true AND profile picture is selected/uploaded AND consent is checked
- const hasProfilePic = window.profilePictureFile !== null || (document.getElementById('profilePicture') && document.getElementById('profilePicture').files.length> 0);
-  const hasProfilePic = window.profilePictureFile !== null || (document.getElementById("profilePicture") && document.getElementById("profilePicture").files.length > 0);
+ const hasProfilePic = window.profilePictureFile !== null || (document.getElementById('profilePicture') && document.getElementById('profilePicture').files.length > 0);
   const consent = document.getElementById("photoPromoConsent");
   const hasConsent = consent ? consent.checked : true;
   const docFileInput = document.getElementById("documentFile");
