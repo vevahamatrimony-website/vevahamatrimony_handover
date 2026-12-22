@@ -12,6 +12,7 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
+const siteConfig = require('./config/site');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -91,10 +92,24 @@ app.use((req, res, next) => {
 app.get('/health', (req, res) => {
     res.json({
         status: 'OK',
-        service: 'VevahaMatrimony API',
+        site: siteConfig.siteKey,
+        site_key: siteConfig.siteKey,
+        site_name: siteConfig.siteName,
+        service: `${siteConfig.brandName || siteConfig.siteName || 'VevahaMatrimony'} API`,
         version: '1.0.0',
         timestamp: new Date().toISOString(),
         supabase_url: process.env.SUPABASE_URL ? '✅ configured' : '❌ missing'
+    });
+});
+
+app.get('/api/site-config', (req, res) => {
+    res.json({
+        siteKey: siteConfig.siteKey,
+        siteName: siteConfig.siteName,
+        shortName: siteConfig.shortName,
+        memberIdPrefix: siteConfig.memberIdPrefix,
+        communityRestriction: siteConfig.communityRestriction,
+        remarriageRules: siteConfig.remarriageRules
     });
 });
 

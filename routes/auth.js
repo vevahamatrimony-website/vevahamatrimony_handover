@@ -5,6 +5,13 @@ const https = require('https');
 const { supabase, supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const { verificationCache } = require('./verification');
+const {
+    detectSchemaColumns,
+    profileBelongsToSite,
+    generateSiteMemberId,
+    sanitizeProfilePayloadForSchema
+} = require('../lib/site-isolation');
+const siteConfig = require('../config/site');
 
 // ══════════════════════════════════════════════════════════════
 // OTP In-Memory Storage & Mailer Setup
@@ -390,6 +397,10 @@ router.post('/login-mobile-otp', async (req, res) => {
             return res.status(404).json({ error: 'No account found with this mobile number. Please register first.' });
         }
 
+        if (!profileBelongsToSite(profile, siteConfig.siteKey)) {
+            return res.status(403).json({ error: `This account belongs to another platform and cannot log in on ${siteConfig.brandName}.` });
+        }
+
         if (profile.is_blocked) {
             return res.status(403).json({ error: 'Your account has been suspended. Contact support.' });
         }
@@ -683,9 +694,14 @@ router.post('/register', async (req, res) => {
             children_gender: 'children_gender'
         };
 
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        const generatedMemberId = await generateSiteMemberId(supabaseAdmin, siteConfig.memberIdPrefix);
+
         // Prepare profile insert object
-        const profileInsert = {
+        let profileInsert = {
             id: userId,
+            member_id: generatedMemberId,
+            site_key: siteConfig.siteKey,
             plan_name: 'free',
             profile_status: 'pending_verification'
         };
@@ -729,6 +745,7 @@ router.post('/register', async (req, res) => {
         }
 
         // 2. Insert profile row — admin client bypasses RLS
+        profileInsert = sanitizeProfilePayloadForSchema(profileInsert, schema);
         const { data: profile, error: profileError } = await supabaseAdmin
             .from('profiles')
             .insert(profileInsert)
@@ -853,6 +870,10 @@ router.post('/login', async (req, res) => {
             return res.status(404).json({ error: 'Profile not found. Please complete registration.' });
         }
 
+        if (!profileBelongsToSite(profile, siteConfig.siteKey)) {
+            return res.status(403).json({ error: `This account belongs to another matrimony portal and cannot sign in on ${siteConfig.brandName}.` });
+        }
+
         if (profile.is_blocked) {
             return res.status(403).json({ error: 'Your account has been suspended. Contact support.' });
         }
@@ -888,6 +909,9 @@ router.post('/sync-google', requireAuth, async (req, res) => {
             .single();
 
         if (existing) {
+            if (!profileBelongsToSite(existing, siteConfig.siteKey)) {
+                return res.status(403).json({ error: `This Google account is registered on another portal.` });
+            }
             return res.json({
                 isNewUser: false,
                 member_id: existing.member_id,
@@ -901,17 +925,21 @@ router.post('/sync-google', requireAuth, async (req, res) => {
             || user.user_metadata?.name
             || user.email.split('@')[0];
         const avatarUrl = user.user_metadata?.avatar_url || null;
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        const googleMemberId = await generateSiteMemberId(supabaseAdmin, siteConfig.memberIdPrefix);
 
         const { data: profile, error } = await supabaseAdmin
             .from('profiles')
-            .insert({
+            .insert(sanitizeProfilePayloadForSchema({
                 id: userId,
+                member_id: googleMemberId,
+                site_key: siteConfig.siteKey,
                 full_name: fullName,
                 email_address: user.email,
                 profile_picture_url: avatarUrl,
                 plan_name: 'free',
                 profile_status: 'incomplete' // redirect to account-settings
-            })
+            }, schema))
             .select()
             .single();
 

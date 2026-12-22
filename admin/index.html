@@ -15,7 +15,7 @@
     <aside class="sidebar" id="sidebar">
         <div class="side-brand">
             <img src="/images/vevaha-logo.png" alt="">
-            <div>Vevaha Admin<small>Control panel</small></div>
+            <div>Vevaha Unified Admin<small id="sideSiteLabel">All 3 Websites</small></div>
         </div>
         <nav>
             <button class="nav-item" data-view="dashboard"><i class="fas fa-gauge-high"></i> Dashboard</button>
@@ -26,10 +26,12 @@
             <button class="nav-item" data-view="enquiries"><i class="fas fa-envelope-open-text"></i> Enquiries <span class="nav-badge" id="enquiryBadge" hidden></span></button>
             <button class="nav-item" data-view="share"><i class="fas fa-share-nodes"></i> Share Profiles</button>
             <button class="nav-item" data-view="usage"><i class="fas fa-chart-pie"></i> Usage</button>
-            <button class="nav-item owner-only" data-view="packages"><i class="fas fa-box-open"></i> Membership Packages</button>
-            <button class="nav-item owner-only" data-view="series"><i class="fas fa-hashtag"></i> Member ID Series</button>
+            <button class="nav-item site-owner-only" data-view="packages"><i class="fas fa-box-open"></i> Membership Packages</button>
+            <button class="nav-item site-owner-only" data-view="series"><i class="fas fa-hashtag"></i> Member ID Series</button>
+            <button class="nav-item site-owner-only" data-view="reports"><i class="fas fa-chart-line"></i> Reports</button>
             <button class="nav-item" data-view="import"><i class="fas fa-file-import"></i> Import Members</button>
-            <button class="nav-item owner-only" data-view="staff"><i class="fas fa-user-shield"></i> Manage Staff</button>
+            <button class="nav-item owner-only" data-view="staff"><i class="fas fa-user-shield"></i> Manage Staff &amp; Roles</button>
+            <button class="nav-item owner-only" data-view="settings"><i class="fas fa-sliders"></i> Settings</button>
             <button class="nav-item" data-view="credentials"><i class="fab fa-whatsapp"></i> Login Credentials <span class="nav-badge" id="credBadge" hidden></span></button>
         </nav>
         <div class="side-foot">
@@ -42,6 +44,15 @@
         <header class="topbar">
             <button class="btn btn-ghost icon-btn menu-toggle" id="menuToggle" aria-label="Menu"><i class="fas fa-bars"></i></button>
             <h2 id="viewTitle">Dashboard</h2>
+            <div class="site-switcher" id="siteSwitcherWrap">
+                <i class="fas fa-globe" style="color:var(--brand)"></i>
+                <select id="siteSwitcher" aria-label="Select Website">
+                    <option value="all">All Websites (Unified)</option>
+                    <option value="vevaha">Vevaha Matrimony (VM)</option>
+                    <option value="vishvakarma">Vishvakarma Matrimony (VK)</option>
+                    <option value="remarriage">Remarriage Matrimony (RM)</option>
+                </select>
+            </div>
             <div class="spacer"></div>
             <button class="btn btn-sm" id="refreshBtn" title="Refresh"><i class="fas fa-rotate"></i></button>
             <span class="role-pill" id="rolePill" hidden></span>
@@ -59,6 +70,10 @@
                 <button class="qa" data-qa-dash="membership"><i class="fas fa-crown"></i><span>Upgrade / extend plan</span></button>
             </div>
             <div class="stats" id="stats"><div class="loading">Loading…</div></div>
+            <div id="siteOverviewSection" hidden style="margin-top:20px">
+                <h2 class="dash-h">Website-wise Dashboards</h2>
+                <div class="site-cards" id="siteOverviewGrid"></div>
+            </div>
 
             <h2 class="dash-h">Needs action</h2>
             <div class="grid-2" style="margin-top:0">
@@ -152,7 +167,7 @@
                 <div class="result-bar" id="memberResultBar"></div>
                 <div class="table-wrap">
                     <table>
-                        <thead><tr><th>Member</th><th>Type</th><th>Contact</th><th>Plan</th><th>Status</th><th>Joined</th><th style="text-align:right">Actions</th></tr></thead>
+                        <thead><tr><th>Member</th><th>Website</th><th>Type</th><th>Contact</th><th>Plan</th><th>Status</th><th>Joined</th><th style="text-align:right">Actions</th></tr></thead>
                         <tbody id="memberRows"></tbody>
                     </table>
                 </div>
@@ -324,7 +339,7 @@
                 <button class="btn btn-primary" id="stAdd"><i class="fas fa-user-plus"></i> Create staff account</button>
             </div>
             <div class="panel"><div class="table-wrap"><table class="st-table">
-                <thead><tr><th>Staff member</th><th>Login email</th><th>Mobile</th><th>Status</th><th>Last login</th><th>Created</th><th></th></tr></thead>
+                <thead><tr><th>Staff member</th><th>Login email</th><th>Role &amp; Websites</th><th>Status</th><th>Last login</th><th>Created</th><th></th></tr></thead>
                 <tbody id="stRows"></tbody></table></div></div>
         </section>
 
@@ -429,6 +444,23 @@
                     <div id="rpBody"><div class="empty">Choose dates and click Check.</div></div>
                 </div>
             </div>
+        </section>
+
+        <section class="content" id="view-reports" hidden>
+            <div class="panel" style="margin-bottom:16px">
+                <div class="panel-head">
+                    <h3><i class="fas fa-chart-line" style="color:var(--brand)"></i> Website-wise Reports &amp; Compliance</h3>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap">
+                        <button class="btn btn-sm" id="repRefreshBtn"><i class="fas fa-rotate"></i> Refresh</button>
+                        <button class="btn btn-sm btn-success" id="repExportCsvBtn"><i class="fas fa-file-csv"></i> Export CSV</button>
+                    </div>
+                </div>
+                <div class="panel-body" id="reportsBody"><div class="loading">Loading reports…</div></div>
+            </div>
+        </section>
+
+        <section class="content" id="view-settings" hidden>
+            <div id="settingsBody"><div class="loading">Loading settings…</div></div>
         </section>
     </div>
 </div>

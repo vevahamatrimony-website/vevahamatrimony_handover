@@ -14,9 +14,15 @@
 
     async function api(path, opts = {}) {
         const isForm = opts.body instanceof FormData;
-        const r = await fetch('/api/admin' + path, {
+        const site = window.__ACTIVE_ADMIN_SITE || 'all';
+        const sep = path.includes('?') ? '&' : '?';
+        const url = '/api/admin' + path + `${sep}site=${encodeURIComponent(site)}`;
+        const r = await fetch(url, {
             credentials: 'same-origin', method: opts.method || 'GET',
-            headers: opts.body && !isForm ? { 'Content-Type': 'application/json' } : {},
+            headers: {
+                ...(opts.body && !isForm ? { 'Content-Type': 'application/json' } : {}),
+                'X-Admin-Site': site
+            },
             body: opts.body ? (isForm ? opts.body : JSON.stringify(opts.body)) : undefined
         });
         if (r.status === 401) { location.replace('/admin/login.html?expired=1'); throw new Error('Session expired'); }
@@ -163,7 +169,7 @@
     }
 
     async function loadSettings() {
-        if (role !== 'owner') { $('#mpSettings').innerHTML = ''; return; }
+        if (!['owner', 'site_admin'].includes(role)) { $('#mpSettings').innerHTML = ''; return; }
         $('#mpSettings').innerHTML = '<div class="loading">Loading…</div>';
         try { renderSettings(await api('/manual-payments/settings')); }
         catch (e) { $('#mpSettings').innerHTML = `<div class="panel" style="margin-bottom:16px"><div class="panel-body" style="color:var(--red)">${esc(e.message)}</div></div>`; }

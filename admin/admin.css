@@ -653,3 +653,18 @@ body:not(.role-staff) .staff-only { display: none; }
 .st-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .st-pw { display: flex; gap: 6px; }
 .st-pw input { flex: 1; }
+
+/* ── Unified Multi-Site Controls ────────── */
+.site-switcher { display: inline-flex; align-items: center; gap: 8px; background: var(--brand-soft); border: 1px solid #fbcfe8; border-radius: 10px; padding: 4px 10px; }
+.site-switcher select { border: 0; background: transparent; font: inherit; font-size: 13px; font-weight: 600; color: var(--brand-dark); outline: none; cursor: pointer; }
+.site-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+@media (max-width: 1024px) { .site-cards { grid-template-columns: 1fr; } }
+.site-card { background: var(--card); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px; border-top: 4px solid var(--brand); display: flex; flex-direction: column; gap: 12px; }
+.site-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.site-card-head h3 { margin: 0; font-size: 16px; }
+.site-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.site-metric { background: #f9fafb; border-radius: 8px; padding: 8px 10px; }
+.site-metric small { display: block; font-size: 11px; color: var(--muted); }
+.site-metric b { font-size: 17px; color: var(--ink); }
+.role-staff .site-owner-only { display: none !important; }
+.rp-site_admin { background: #ede9fe; color: #5b21b6; }

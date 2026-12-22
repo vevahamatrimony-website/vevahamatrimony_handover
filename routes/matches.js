@@ -1,6 +1,8 @@
 const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
+const { detectSchemaColumns, applySiteFilter } = require('../lib/site-isolation');
+const siteConfig = require('../config/site');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -115,7 +117,8 @@ router.get('/recommended', requireAuth, async (req, res) => {
         }
 
         // 3. Build Query
-        let query = supabaseAdmin
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
                 id, member_id, full_name, gender, date_of_birth,
@@ -130,7 +133,7 @@ router.get('/recommended', requireAuth, async (req, res) => {
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
             .neq('id', req.userId)
-            .not('is_managed', 'is', true);
+            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
 
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
 
@@ -277,7 +280,8 @@ router.get('/preferred', requireAuth, async (req, res) => {
         }
 
         // 3. Query all public, active, opposite-gender profiles
-        let query = supabaseAdmin
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
                 id, member_id, full_name, gender, date_of_birth,
@@ -292,7 +296,7 @@ router.get('/preferred', requireAuth, async (req, res) => {
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
             .neq('id', req.userId)
-            .not('is_managed', 'is', true);
+            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
 
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
 
@@ -443,7 +447,8 @@ router.get('/', requireAuth, async (req, res) => {
 
         const offset = (parseInt(page) - 1) * parseInt(limit);
 
-        let query = supabaseAdmin
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
                 id, member_id, full_name, gender, date_of_birth,
@@ -460,7 +465,7 @@ router.get('/', requireAuth, async (req, res) => {
             .neq('id', req.userId)        // exclude self
             .not('is_managed', 'is', true)
             .range(offset, offset + parseInt(limit) - 1)
-            .order('created_at', { ascending: false });
+            .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
 
         // Apply filters
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
@@ -565,7 +570,8 @@ router.get('/search', requireAuth, async (req, res) => {
             return res.status(400).json({ error: 'Search query must be at least 2 characters' });
         }
 
-        const { data, error, count } = await withTimeout(
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        const searchQ = applySiteFilter(
             supabaseAdmin
                 .from('profiles')
                 .select('id, member_id, full_name, gender, date_of_birth, city, state, religion, caste, education, job_roles, profile_picture_url, plan_name, hide_photo', { count: 'exact' })
@@ -575,6 +581,12 @@ router.get('/search', requireAuth, async (req, res) => {
                 .not('is_managed', 'is', true)
                 .or(`full_name.ilike.%${q}%,city.ilike.%${q}%,religion.ilike.%${q}%,caste.ilike.%${q}%,job_roles.ilike.%${q}%`)
                 .range(offset, offset + parseInt(limit) - 1),
+            schema.hasSiteKey,
+            siteConfig.siteKey,
+            'profiles'
+        );
+        const { data, error, count } = await withTimeout(
+            searchQ,
             TIMEOUT_MS.QUERY,
             'searchMatches'
         );

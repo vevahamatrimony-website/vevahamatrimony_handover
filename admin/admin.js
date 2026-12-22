@@ -30,11 +30,32 @@
         img.replaceWith(ph);
     }, true);
 
+    const SITE_INFO = {
+        all: { name: 'All Websites (Unified)', short: 'ALL', cls: 'b-gray' },
+        vevaha: { name: 'Vevaha Matrimony', short: 'VM', cls: 'b-pink' },
+        vishvakarma: { name: 'Vishvakarma Matrimony', short: 'VK', cls: 'b-amber' },
+        remarriage: { name: 'Remarriage Matrimony', short: 'RM', cls: 'b-blue' }
+    };
+    let ACTIVE_SITE = localStorage.getItem('vm_admin_site') || 'all';
+    window.__ACTIVE_ADMIN_SITE = ACTIVE_SITE;
+
+    function siteBadge(sk) {
+        const s = SITE_INFO[sk] || SITE_INFO.vevaha;
+        return `<span class="badge ${s.cls}" title="${esc(s.name)}">${esc(s.short)} · ${esc(s.name)}</span>`;
+    }
+
+    function withSiteParam(path) {
+        if (!path || path.startsWith('/me') || path.startsWith('/login') || path.startsWith('/logout') || path.includes('site=')) return path;
+        return path + (path.includes('?') ? '&' : '?') + 'site=' + encodeURIComponent(ACTIVE_SITE);
+    }
+
     async function api(path, opts = {}) {
-        const r = await fetch('/api/admin' + path, {
+        const hdrs = { 'X-Admin-Site': ACTIVE_SITE, ...(opts.headers || {}) };
+        if (opts.body) hdrs['Content-Type'] = 'application/json';
+        const r = await fetch('/api/admin' + withSiteParam(path), {
             credentials: 'same-origin',
-            headers: opts.body ? { 'Content-Type': 'application/json' } : {},
             ...opts,
+            headers: hdrs,
             body: opts.body ? JSON.stringify(opts.body) : undefined
         });
         if (r.status === 401) { location.replace('/admin/login.html?expired=1'); throw new Error('Session expired'); }
@@ -132,20 +153,27 @@
     }
 
     // ═════════════ Navigation ═════════════
-    const titles = { dashboard: 'Dashboard', members: 'Members', kyc: 'KYC Verification', payments: 'Payments', series: 'Member ID Series', import: 'Import Members', credentials: 'Login Credentials', packages: 'Membership Packages', usage: 'Usage — paid members', share: 'Share Profiles', staff: 'Manage Staff', manualpay: 'Manual Payments', enquiries: 'Customer Enquiries' };
+    const titles = { dashboard: 'Dashboard', members: 'Members', kyc: 'KYC Verification', payments: 'Payments', series: 'Member ID Series', import: 'Import Members', credentials: 'Login Credentials', packages: 'Membership Packages', usage: 'Usage — paid members', share: 'Share Profiles', staff: 'Manage Staff & Roles', manualpay: 'Manual Payments', enquiries: 'Customer Enquiries', reports: 'Reports & Compliance', settings: 'Centralized Settings' };
     let currentView = 'dashboard';
 
     let ROLE = 'owner';
-    const OWNER_VIEWS = ['packages', 'series', 'staff'];
+    const OWNER_ONLY_VIEWS = ['staff', 'settings'];
+    const SITE_OWNER_VIEWS = ['packages', 'series', 'reports', 'import'];
+    function canView(view) {
+        if (ROLE === 'owner') return true;
+        if (OWNER_ONLY_VIEWS.includes(view)) return false;
+        if (ROLE === 'staff' && SITE_OWNER_VIEWS.includes(view)) return false;
+        return true;
+    }
     function show(view) {
-        if (ROLE !== 'owner' && OWNER_VIEWS.includes(view)) view = 'dashboard';
+        if (!canView(view)) view = 'dashboard';
         currentView = view;
         $$('.content').forEach(s => s.hidden = s.id !== 'view-' + view);
         $$('.nav-item[data-view]').forEach(n => n.classList.toggle('active', n.dataset.view === view));
-        $('#viewTitle').textContent = titles[view];
+        $('#viewTitle').textContent = titles[view] || 'Admin';
         $('#sidebar').classList.remove('open');
         if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
-        ({ dashboard: loadDashboard, members: loadMembers, kyc: loadKyc, payments: loadPayments, series: loadSeries, import: loadImport, credentials: loadCredentials, packages: loadPackages, usage: loadUsage, share: loadShare, staff: loadStaff, manualpay: () => window.VMManualPay && window.VMManualPay.load(ROLE), enquiries: loadEnquiries })[view]();
+        ({ dashboard: loadDashboard, members: loadMembers, kyc: loadKyc, payments: loadPayments, series: loadSeries, import: loadImport, credentials: loadCredentials, packages: loadPackages, usage: loadUsage, share: loadShare, staff: loadStaff, manualpay: () => window.VMManualPay && window.VMManualPay.load(ROLE), enquiries: loadEnquiries, reports: loadReports, settings: loadSettings })[view]();
     }
 
     $$('.nav-item[data-view]').forEach(n => n.addEventListener('click', () => show(n.dataset.view)));
@@ -189,22 +217,31 @@
                 <td>—</td>
                 <td><small style="color:var(--muted)">To change or disable it, edit or remove ADMIN_BOOTSTRAP_STAFF_USERNAME and ADMIN_BOOTSTRAP_STAFF_PASSWORD_HASH in Hostinger and redeploy.</small></td></tr>`
                 : t.misconfigured ? `<tr><td colspan="7" class="empty"><i class="fas fa-triangle-exclamation" style="color:var(--amber)"></i> The temporary staff login in Hostinger is set up incorrectly and is switched off (check the username and password hash, and that they differ from the Owner's).</td></tr>` : '';
-            $('#stRows').innerHTML = tempRow + (staffRows.length ? staffRows.map(s => `<tr>
-                <td><div class="person"><div class="ph st-av">${esc((s.name || s.email)[0].toUpperCase())}</div><div><b>${esc(s.name || '—')}</b><small>Staff</small></div></div></td>
+            $('#stRows').innerHTML = tempRow + (staffRows.length ? staffRows.map(s => {
+                const roleLabel = s.role === 'site_admin' ? 'Site Admin' : 'Staff';
+                const siteChips = (s.allowedSites || ['vevaha', 'vishvakarma', 'remarriage']).map(sk => `<span class="badge ${SITE_INFO[sk]?.cls || 'b-gray'}" style="margin-right:3px">${esc(SITE_INFO[sk]?.short || sk)}</span>`).join('');
+                return `<tr>
+                <td><div class="person"><div class="ph st-av">${esc((s.name || s.email)[0].toUpperCase())}</div><div><b>${esc(s.name || '—')}</b><small>${esc(roleLabel)}</small></div></div></td>
                 <td>${esc(s.email)}</td>
-                <td>${s.mobile ? `<a href="tel:${esc(s.mobile)}">${esc(s.mobile)}</a>` : '—'}</td>
+                <td><div><span class="badge ${s.role === 'site_admin' ? 'b-blue' : 'b-gray'}">${esc(roleLabel)}</span></div><div style="margin-top:4px">${siteChips}</div>${s.mobile ? `<div style="margin-top:4px;font-size:11px"><a href="tel:${esc(s.mobile)}">${esc(s.mobile)}</a></div>` : ''}</td>
                 <td>${s.disabled ? '<span class="badge b-red"><i class="fas fa-ban"></i> Disabled</span>' : '<span class="badge b-green"><i class="fas fa-circle-check"></i> Active</span>'}</td>
                 <td>${s.last_sign_in_at ? fmtDateTime(s.last_sign_in_at) : '<small style="color:var(--muted)">Never</small>'}</td>
                 <td>${fmtDate(s.created_at)}</td>
                 <td><div class="st-actions">
-                  <button class="btn btn-sm" data-st="edit" data-id="${esc(s.id)}" title="Edit name / mobile"><i class="fas fa-pen"></i></button>
+                  <button class="btn btn-sm" data-st="edit" data-id="${esc(s.id)}" title="Edit role, websites &amp; details"><i class="fas fa-pen"></i></button>
                   <button class="btn btn-sm" data-st="password" data-id="${esc(s.id)}"><i class="fas fa-key"></i> Password</button>
                   <button class="btn btn-sm" data-st="toggle" data-id="${esc(s.id)}">${s.disabled ? '<i class="fas fa-unlock"></i> Enable' : '<i class="fas fa-ban"></i> Disable'}</button>
                   <button class="btn btn-sm" data-st="remove" data-id="${esc(s.id)}" style="color:var(--red)"><i class="fas fa-trash"></i> Remove</button>
-                </div></td></tr>`).join('')
+                </div></td></tr>`;
+            }).join('')
                 : '<tr><td colspan="7" class="empty"><i class="fas fa-user-plus" style="font-size:28px;color:var(--brand)"></i><br>No staff accounts yet. Click <b>Create staff account</b> to add one.</td></tr>');
         } catch (err) { $('#stRows').innerHTML = `<tr><td colspan="7" class="empty">${esc(err.message)}</td></tr>`; }
     }
+    const siteCheckboxesHtml = (selected = ['vevaha', 'vishvakarma', 'remarriage']) => ['vevaha', 'vishvakarma', 'remarriage'].map(sk =>
+        `<label style="display:inline-flex;align-items:center;gap:6px;margin-right:14px;font-size:13px;cursor:pointer"><input type="checkbox" name="allowedSites" value="${sk}" ${selected.includes(sk) ? 'checked' : ''}> ${esc(SITE_INFO[sk].name)} (${esc(SITE_INFO[sk].short)})</label>`
+    ).join('');
+    const readCheckedSites = (form) => $$('input[name="allowedSites"]:checked', form).map(c => c.value);
+
     function staffForm(title, fields, submitText, onSubmit) {
         const { form, close } = openFormModal(`
           <h3>${title}</h3>
@@ -214,21 +251,25 @@
             e.preventDefault();
             const err = $('#stErr', form), btn = $('[type=submit]', form);
             err.hidden = true; btn.disabled = true;
-            try { await onSubmit(form.elements); close(); loadStaff(); }
+            try { await onSubmit(form.elements, form); close(); loadStaff(); }
             catch (ex) { err.textContent = ex.message; err.hidden = false; btn.disabled = false; }
         };
         const first = $('input', form); if (first) first.focus();
     }
     const pwField = (label) => `<div class="field"><label>${label}</label><div class="st-pw"><input name="password" type="password" minlength="8" autocomplete="new-password" required><button type="button" class="btn btn-sm" onclick="const i=this.previousElementSibling;i.type=i.type==='password'?'text':'password'"><i class="fas fa-eye"></i></button></div><small style="color:var(--muted)">At least 8 characters with letters and numbers</small></div>`;
-    $('#stAdd').onclick = () => staffForm('<i class="fas fa-user-plus" style="color:var(--brand)"></i> Create staff account', `
+    $('#stAdd').onclick = () => staffForm('<i class="fas fa-user-plus" style="color:var(--brand)"></i> Create staff / admin account', `
         <div class="field"><label>Full name *</label><input name="name" maxlength="80" required></div>
         <div class="field"><label>Login email *</label><input name="email" type="email" required placeholder="staff@example.com"></div>
         <div class="field"><label>Mobile number</label><input name="mobile" type="tel" maxlength="14"></div>
+        <div class="field"><label>Role *</label><select name="role"><option value="staff">Staff (KYC, Enquiries, Support)</option><option value="site_admin">Site Admin (Members, KYC, Reports, Packages)</option></select></div>
+        <div class="field"><label>Allowed websites</label><div style="padding:6px 0">${siteCheckboxesHtml()}</div></div>
         ${pwField('Password *')}
-        <small style="color:var(--muted)">Share the email and password with the staff member. They log in at <b>${location.origin}/admin/login.html</b>.</small>`,
-        'Create account', async (f) => {
-            await api('/staff', { method: 'POST', body: { name: f.name.value, email: f.email.value, mobile: f.mobile.value, password: f.password.value } });
-            toast('Staff account created');
+        <small style="color:var(--muted)">Share the email and password with the team member. They log in at <b>${location.origin}/admin/login.html</b>.</small>`,
+        'Create account', async (f, form) => {
+            const allowedSites = readCheckedSites(form);
+            if (!allowedSites.length) throw new Error('Select at least one website');
+            await api('/staff', { method: 'POST', body: { name: f.name.value, email: f.email.value, mobile: f.mobile.value, role: f.role.value, allowedSites, password: f.password.value } });
+            toast('Account created');
         });
     $('#stRows').addEventListener('click', async (e) => {
         const b = e.target.closest('[data-st]'); if (!b) return;
@@ -236,8 +277,15 @@
         const who = esc(s.name || s.email);
         if (b.dataset.st === 'edit') return staffForm(`Edit ${who}`, `
             <div class="field"><label>Full name *</label><input name="name" maxlength="80" value="${esc(s.name)}" required></div>
-            <div class="field"><label>Mobile number</label><input name="mobile" type="tel" maxlength="14" value="${esc(s.mobile)}"></div>`,
-            'Save', async (f) => { await api('/staff/' + s.id, { method: 'PUT', body: { name: f.name.value, mobile: f.mobile.value } }); toast('Saved'); });
+            <div class="field"><label>Mobile number</label><input name="mobile" type="tel" maxlength="14" value="${esc(s.mobile)}"></div>
+            <div class="field"><label>Role</label><select name="role"><option value="staff" ${s.role !== 'site_admin' ? 'selected' : ''}>Staff</option><option value="site_admin" ${s.role === 'site_admin' ? 'selected' : ''}>Site Admin</option></select></div>
+            <div class="field"><label>Allowed websites</label><div style="padding:6px 0">${siteCheckboxesHtml(s.allowedSites || ['vevaha', 'vishvakarma', 'remarriage'])}</div></div>`,
+            'Save', async (f, form) => {
+                const allowedSites = readCheckedSites(form);
+                if (!allowedSites.length) throw new Error('Select at least one website');
+                await api('/staff/' + s.id, { method: 'PUT', body: { name: f.name.value, mobile: f.mobile.value, role: f.role.value, allowedSites } });
+                toast('Saved');
+            });
         if (b.dataset.st === 'password') return staffForm(`Change password — ${who}`, pwField('New password *') + '<small style="color:var(--muted)">They will be logged out and must sign in with the new password.</small>',
             'Change password', async (f) => { await api('/staff/' + s.id + '/password', { method: 'PUT', body: { password: f.password.value } }); toast('Password changed'); });
         if (b.dataset.st === 'toggle') {
@@ -520,7 +568,7 @@
 
     // ═════════════ Dashboard ═════════════
     async function loadDashboard() {
-        if (ROLE === 'owner') loadInsights();
+        if (ROLE === 'owner' || ROLE === 'site_admin') loadInsights();
         try {
             const s = await api('/stats');
             updateKycBadge(s.pending_kyc);
@@ -541,6 +589,29 @@
                 { label: "Today's New Registrations", value: s.today_registrations, sub: 'Since midnight (IST)', icon: 'fa-user-plus', color: 'c-blue', goto: 'members', type: 'live', filter: 'today' },
                 { label: 'Blocked Members', value: s.blocked_members, sub: 'Cannot log in', icon: 'fa-ban', color: 'c-red', goto: 'members', type: 'live', filter: 'blocked' }
             ].filter(o => !(o.goto === 'payments' && s.total_revenue == null)).map(card).join('');
+
+            const siteSec = $('#siteOverviewSection');
+            const siteGrid = $('#siteOverviewGrid');
+            if (siteSec && siteGrid && Array.isArray(s.sites_breakdown) && ACTIVE_SITE === 'all') {
+                siteSec.hidden = false;
+                siteGrid.innerHTML = s.sites_breakdown.map(w => `
+                  <div class="site-card" style="border-top-color:${esc(w.color || '#db2777')};cursor:pointer" data-switch-site="${esc(w.key)}">
+                    <div class="site-card-head">
+                      <div><b>${esc(w.name)}</b><br><small style="color:var(--muted)">ID Prefix: ${esc(w.prefix)}</small></div>
+                      <span class="badge ${esc(w.badgeClass || 'b-pink')}">${esc(w.prefix)}</span>
+                    </div>
+                    <div class="site-metrics">
+                      <div><b>${w.live_members}</b><span>Live</span></div>
+                      <div><b>${w.verified_members}</b><span>Verified</span></div>
+                      <div><b>${w.pending_kyc}</b><span>Pending KYC</span></div>
+                      <div><b>${w.paid_subscribers}</b><span>Paid</span></div>
+                      <div><b>${w.ongoing_divorce_cases || 0}</b><span>Ongoing Cases</span></div>
+                      <div><b>${w.total_revenue != null ? inr(w.total_revenue) : '—'}</b><span>Revenue</span></div>
+                    </div>
+                  </div>`).join('');
+            } else if (siteSec) {
+                siteSec.hidden = true;
+            }
         } catch (err) {
             $('#stats').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
         }
@@ -640,19 +711,19 @@
     async function loadMembers() {
         syncToolbar();
         const tbody = $('#memberRows');
-        tbody.innerHTML = '<tr><td colspan="7" class="loading">Loading…</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="loading">Loading…</td></tr>';
         try {
             const q = new URLSearchParams({ type: state.type, filter: state.filter, gender: state.gender, plan: state.type === 'live' ? state.plan : '', series: state.series, search: state.search, page: state.page, limit: state.limit });
             const d = await api('/members?' + q);
             state.rows = d.rows;
-            tbody.innerHTML = d.rows.length ? d.rows.map(rowHtml).join('') : '<tr><td colspan="7" class="empty">No members match these filters.</td></tr>';
+            tbody.innerHTML = d.rows.length ? d.rows.map(rowHtml).join('') : '<tr><td colspan="8" class="empty">No members match these filters.</td></tr>';
             const start = d.total ? (d.page - 1) * d.limit + 1 : 0;
             $('#pagerInfo').textContent = `Showing ${start}–${Math.min(d.page * d.limit, d.total)} of ${d.total}`;
             renderResultBar(d.total);
             $('#prevPage').disabled = d.page <= 1;
             $('#nextPage').disabled = d.page >= d.pages;
         } catch (err) {
-            tbody.innerHTML = `<tr><td colspan="7" class="empty">${esc(err.message)}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="8" class="empty">${esc(err.message)}</td></tr>`;
         }
     }
 
@@ -661,12 +732,14 @@
                          m.email && `<div style="color:var(--muted);font-size:12px">${esc(m.email)}</div>`,
                          m.source === 'offline' && m.city && `<div style="color:var(--muted);font-size:12px">${esc(String(m.city).slice(0, 40))}</div>`,
                          m.source === 'live' && m.city && `<div style="color:var(--muted);font-size:12px">${esc(m.city)}</div>`].filter(Boolean).join('');
+        const restrictedTag = m.divorce_ongoing_restricted ? '<div><span class="badge b-red" style="margin-top:4px"><i class="fas fa-gavel"></i> Divorce Ongoing</span></div>' : '';
         return `<tr>
             <td>${personCell(m)}</td>
+            <td>${siteBadge(m.site_key || 'vevaha')}</td>
             <td>${m.source === 'live' ? '<span class="badge b-pink">Live</span>' : '<span class="badge b-gray">Offline</span>'}</td>
             <td>${contact || '—'}</td>
             <td>${planBadge(m)}</td>
-            <td>${statusBadges(m)}</td>
+            <td>${statusBadges(m)}${restrictedTag}</td>
             <td style="white-space:nowrap">${fmtDate(m.created_at)}</td>
             <td><div class="actions">
                 <button class="btn btn-sm" data-open="${m.source}:${esc(m.id)}">View</button>
@@ -876,9 +949,9 @@
     function closeDrawer() { $('#drawerRoot').innerHTML = ''; drawerMember = null; }
 
     const LIVE_GROUPS = [
-        ['Basic details', 'fa-user', ['member_id', 'full_name', 'registering_on_behalf_of', 'gender', 'date_of_birth', 'time_of_birth', 'place_of_birth', 'mobile_number', 'email_address']],
+        ['Basic details', 'fa-user', ['site_key', 'member_id', 'full_name', 'registering_on_behalf_of', 'gender', 'date_of_birth', 'time_of_birth', 'place_of_birth', 'mobile_number', 'email_address']],
         ['Physical', 'fa-person', ['height', 'height_custom', 'weight', 'body_type', 'skin_colour', 'disability', 'disability_other']],
-        ['Marital', 'fa-ring', ['marital_status', 'number_of_children', 'children_living_status', 'children_gender', 'divorce_case_number']],
+        ['Marital & Legal', 'fa-ring', ['marital_status', 'divorce_case_number', 'divorce_court_name', 'divorce_case_status', 'divorce_decree_number', 'divorce_date', 'divorce_ongoing_restricted', 'remarriage_verified_finalized', 'number_of_children', 'children_living_status', 'children_gender']],
         ['Lifestyle', 'fa-mug-hot', ['spoken_language', 'mother_tongue', 'eating_habits', 'smoking_habits', 'drinking_habits']],
         ['Education & career', 'fa-briefcase', ['education', 'studied_at', 'employment_status', 'annual_income', 'job_roles', 'job_roles_other', 'works_at']],
         ['Address', 'fa-location-dot', ['house_building', 'locality', 'city', 'state', 'pin_code', 'native_place']],
@@ -1027,8 +1100,14 @@
     const MARRIED_BEFORE = { field: 'marital_status', notIn: ['', 'never-married', 'Never Married'] };
     // Same fields, labels, order and dropdown values as the website registration form (register.html)
     const HAS_CHILDREN = [MARRIED_BEFORE, { field: 'number_of_children', notIn: ['', '0'] }];
+    const SITE_SELECT_OPTS = [
+        { value: 'vevaha', label: 'Vevaha Matrimony (VM)' },
+        { value: 'vishvakarma', label: 'Vishvakarma Matrimony (VK)' },
+        { value: 'remarriage', label: 'Remarriage Matrimony (RM)' }
+    ];
     const LIVE_FORM = [
-        ['Login & contact', [
+        ['Website & Account', [
+            ['site_key', 'Website', 'select', SITE_SELECT_OPTS, false, 'create'],
             ['full_name', 'Full Name *', 'text', null, true],
             ['mobile_number', 'Mobile Number * (used to log in)', 'tel', null, true],
             ['email_address', 'Email (optional)', 'email'],
@@ -1047,7 +1126,11 @@
             ['disability_other', 'Please specify the condition', 'text', null, false, null, { field: 'disability', in: ['other', 'physical', 'visual', 'hearing'] }]]],
         ['Marital', [
             ['marital_status', 'Marital Status', 'select', O('marital_status')],
-            ['divorce_case_number', 'Court Case Number', 'text', null, false, null, { field: 'marital_status', in: ['awaiting-divorce'] }],
+            ['divorce_case_number', 'Court Case Number', 'text', null, false, null, { field: 'marital_status', in: ['awaiting-divorce', 'Divorce Case Ongoing'] }],
+            ['divorce_court_name', 'Court Name', 'text', null, false, null, { field: 'marital_status', in: ['awaiting-divorce', 'Divorce Case Ongoing', 'divorced', 'Divorced'] }],
+            ['divorce_case_status', 'Case Status / Stage', 'text', null, false, null, { field: 'marital_status', in: ['awaiting-divorce', 'Divorce Case Ongoing'] }],
+            ['divorce_decree_number', 'Divorce Decree / Order Number', 'text', null, false, null, { field: 'marital_status', in: ['divorced', 'Divorced'] }],
+            ['divorce_date', 'Divorce Date', 'date', null, false, null, { field: 'marital_status', in: ['divorced', 'Divorced'] }],
             ['number_of_children', 'Number of Children', 'select', O('number_of_children'), false, null, MARRIED_BEFORE],
             ['children_living_status', 'Children Living Status', 'select', O('children_living_status'), false, null, HAS_CHILDREN],
             ['children_gender', "Children's Gender", 'select', O('children_gender'), false, null, HAS_CHILDREN]]],
@@ -1339,8 +1422,8 @@
         $('.overlay', root).onclick = confirmClose;
 
         let p = source === 'live'
-            ? { plan_name: 'free', profile_status: 'not_submitted', profile_visibility: 'public', membership_status: 'active', hide_photo: false, hide_horoscope: false, is_managed: false, is_manually_online: true }
-            : { status: 'active' };
+            ? { site_key: ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE, plan_name: 'free', profile_status: 'not_submitted', profile_visibility: 'public', membership_status: 'active', hide_photo: false, hide_horoscope: false, is_managed: false, is_manually_online: true }
+            : { site_key: ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE, status: 'active' };
         try {
             if (isEdit) p = (await api(`/members/${source}/${encodeURIComponent(id)}`)).profile;
         } catch (err) { toast(err.message, true); return closeDrawer(); }
@@ -1620,14 +1703,14 @@
                 }
                 if (file) {
                     const fd = new FormData(); fd.append('photo', file);
-                    const r = await fetch(`/api/admin/members/${source}/${encodeURIComponent(targetId)}/photo`, { method: 'POST', body: fd, credentials: 'same-origin' });
+                    const r = await fetch(`/api/admin/members/${source}/${encodeURIComponent(targetId)}/photo`, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Admin-Site': ACTIVE_SITE } });
                     if (!r.ok) toast('Saved, but the photo upload failed: ' + ((await r.json().catch(() => ({}))).error || r.status), true);
                 }
                 // ID proofs chosen in the form
                 for (const input of $$('input[data-doc-type]', form)) {
                     if (!input.files[0] || source !== 'live') continue;
                     const fd = new FormData(); fd.append('doc_type', input.dataset.docType); fd.append('document', input.files[0]);
-                    const r = await fetch(`/api/admin/members/live/${encodeURIComponent(targetId)}/document`, { method: 'POST', body: fd, credentials: 'same-origin' });
+                    const r = await fetch(`/api/admin/members/live/${encodeURIComponent(targetId)}/document`, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Admin-Site': ACTIVE_SITE } });
                     if (!r.ok) toast(`Saved, but the ${input.dataset.docType === 'horoscope' ? 'horoscope' : 'proof'} upload failed: ` +((await r.json().catch(() => ({}))).error || r.status), true);
                 }
                 if (!file) toast(isEdit ? 'Changes saved' : 'Member created');
@@ -2296,8 +2379,11 @@
               <div class="kyc-card" data-kyc="${esc(k.id)}">
                 <div class="kyc-head">
                   <div class="person">${avatar(k.photo, k.full_name)}<div><b>${esc(k.full_name)}</b><small>${[k.member_id, k.gender && titleCase(k.gender), k.age && k.age + ' yrs'].filter(Boolean).map(esc).join(' · ')}</small></div></div>
+                  ${siteBadge(k.site_key || 'vevaha')}
                   ${kycBadge(k.kyc_status)}
+                  ${k.divorce_ongoing_restricted ? '<span class="badge b-red"><i class="fas fa-gavel"></i> Divorce Ongoing</span>' : ''}
                   <button class="btn btn-sm" data-open="live:${esc(k.id)}"><i class="fas fa-eye"></i> Full profile</button>
+                  ${k.divorce_ongoing_restricted ? '<button class="btn btn-sm btn-primary" data-kyc-act="finalize-divorce" title="Mark divorce finalized &amp; unlock matchmaking"><i class="fas fa-gavel"></i> Finalize Divorce</button>' : ''}
                   ${k.kyc_status !== 'rejected' ? '<button class="btn btn-sm btn-danger" data-kyc-act="reject"><i class="fas fa-xmark"></i> Reject</button>' : ''}
                   ${k.kyc_status !== 'verified' ? '<button class="btn btn-sm btn-success" data-kyc-act="approve"><i class="fas fa-check"></i> Approve</button>' : ''}
                   ${k.kyc_status !== 'pending' ? '<button class="btn btn-sm" data-kyc-act="pending" title="Send back to the review queue"><i class="fas fa-rotate-left"></i> Back to pending</button>' : ''}
@@ -2307,6 +2393,11 @@
                   <span>Registered: <b>${fmtDateTime(k.created_at)}</b></span>
                   ${k.date_of_birth ? `<span>DOB: <b>${esc(fmtDate(k.date_of_birth))}</b></span>` : ''}
                   ${k.marital_status ? `<span>Marital: <b>${esc(k.marital_status)}</b></span>` : ''}
+                  ${k.divorce_case_number ? `<span>Case No: <b>${esc(k.divorce_case_number)}</b></span>` : ''}
+                  ${k.divorce_decree_number ? `<span>Decree No: <b>${esc(k.divorce_decree_number)}</b></span>` : ''}
+                  ${k.divorce_court_name ? `<span>Court: <b>${esc(k.divorce_court_name)}</b></span>` : ''}
+                  ${k.divorce_case_status ? `<span>Case Status: <b>${esc(k.divorce_case_status)}</b></span>` : ''}
+                  ${k.divorce_date ? `<span>Divorce Date: <b>${esc(fmtDate(k.divorce_date))}</b></span>` : ''}
                   ${k.city ? `<span>City: <b>${esc(k.city)}</b></span>` : ''}
                   ${k.phone ? `<span>Phone: <b>${esc(k.phone)}</b></span>` : ''}
                   ${k.email ? `<span>Email: <b>${esc(k.email)}</b></span>` : ''}
@@ -2383,6 +2474,10 @@
                 if (!reason) return toast('Please give a reason', true);
                 await api(`/kyc/${encodeURIComponent(id)}/reject`, { method: 'POST', body: { reason } });
                 toast('KYC rejected');
+            } else if (act.dataset.kycAct === 'finalize-divorce') {
+                if (!(await modal({ title: 'Finalize Divorce Status?', message: `Confirm court divorce decree proofs have been verified for <b>${esc(name)}</b>. Their marital status will update to Divorced and marriage arrangement restrictions will be lifted.`, confirmText: 'Finalize & Unlock' }))) return;
+                await api(`/kyc/${encodeURIComponent(id)}/finalize-divorce`, { method: 'POST', body: {} });
+                toast('Divorce finalized and matchmaking unlocked');
             } else if (act.dataset.kycAct === 'pending') {
                 if (!(await modal({ title: 'Send back to pending?', message: `<b>${esc(name)}</b> will return to the review queue.`, confirmText: 'Move to pending' }))) return;
                 await api(`/members/live/${encodeURIComponent(id)}/action`, { method: 'POST', body: { action: 'set_kyc', status: 'pending_verification', reason: 'Moved back to review' } });
@@ -2499,7 +2594,7 @@
     $('#paySearch').addEventListener('input', () => { clearTimeout(paySearchTimer); paySearchTimer = setTimeout(() => { pay.page = 1; loadLedger(); }, 350); });
     $('#payPrev').onclick = () => { pay.page--; loadLedger(); };
     $('#payNext').onclick = () => { pay.page++; loadLedger(); };
-    $('#payExport').onclick = () => { window.location.href = '/api/admin/ledger/export?' + payParams(); };
+    $('#payExport').onclick = () => { window.location.href = '/api/admin/ledger/export?' + payParams() + '&site=' + encodeURIComponent(ACTIVE_SITE); };
 
     // Invoice for any paid row in the ledger
     document.addEventListener('click', (e) => {
@@ -3363,33 +3458,186 @@
         }
     });
 
+    // ═════════════ Website-wise Reports & Centralized Settings ═════════════
+    async function loadReports() {
+        const body = $('#reportsBody');
+        if (!body) return;
+        body.innerHTML = '<div class="loading">Loading reports…</div>';
+        try {
+            const d = await api('/reports/overview');
+            const sites = d.websites || [];
+            const rowsHtml = sites.map(w => {
+                const mList = Object.entries(w.marital_breakdown || {}).map(([k, v]) => `<span class="badge b-gray" style="margin:2px">${esc(k)}: ${v}</span>`).join(' ');
+                return `
+                  <div class="panel" style="margin-bottom:14px;border-left:4px solid ${esc(w.color || '#db2777')}">
+                    <div class="panel-head">
+                      <div><b>${esc(w.name)}</b> <small style="color:var(--muted)">(${esc(w.prefix)})</small></div>
+                      <span class="badge ${esc(w.badgeClass || 'b-pink')}">${w.live_members} Live · ${w.offline_members} Offline</span>
+                    </div>
+                    <div class="panel-body">
+                      <div class="site-metrics" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:10px">
+                        <div><b>${w.male_count} / ${w.female_count}</b><span>Male / Female</span></div>
+                        <div><b>${w.verified_members}</b><span>Verified</span></div>
+                        <div><b>${w.pending_kyc}</b><span>Pending KYC</span></div>
+                        <div><b>${w.paid_subscribers}</b><span>Paid Plans</span></div>
+                        <div><b>${w.ongoing_divorce_cases || 0}</b><span>Ongoing Cases</span></div>
+                        <div><b>${w.finalized_divorces || 0}</b><span>Finalized Divorces</span></div>
+                        <div><b>${inr(w.total_revenue)}</b><span>Total Revenue</span></div>
+                        <div><b>${inr(w.revenue_this_month)}</b><span>This Month</span></div>
+                      </div>
+                      <div style="font-size:12px;color:var(--muted)">Marital breakdown: ${mList || '—'}</div>
+                    </div>
+                  </div>`;
+            }).join('');
+            body.innerHTML = rowsHtml || '<div class="empty">No websites available for your role.</div>';
+        } catch (err) {
+            body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+        }
+    }
+    if ($('#repRefreshBtn')) $('#repRefreshBtn').onclick = () => loadReports();
+    if ($('#repExportCsvBtn')) $('#repExportCsvBtn').onclick = () => {
+        window.location.href = '/api/admin/reports/export?site=' + encodeURIComponent(ACTIVE_SITE);
+    };
+
+    async function loadSettings() {
+        const body = $('#settingsBody');
+        if (!body) return;
+        body.innerHTML = '<div class="loading">Loading centralized settings…</div>';
+        try {
+            const d = await api('/settings');
+            const sites = Object.values(d.sites || {});
+            body.innerHTML = `
+              <div class="panel" style="margin-bottom:16px">
+                <div class="panel-head"><h3><i class="fas fa-database" style="color:var(--brand)"></i> Multi-Website Schema &amp; Isolation</h3>
+                  <span class="badge ${d.schema_migrated ? 'b-green' : 'b-amber'}">${d.schema_migrated ? 'DB Migrated (site_key + remarriage)' : 'Prefix Fallback Active (Run migration SQL)'}</span>
+                </div>
+                <div class="panel-body" style="font-size:13px;color:var(--muted)">
+                  <code>site_key</code> column: <b>${d.has_site_key_column ? 'Detected' : 'Missing (using VM/VK/RM prefix isolation)'}</b> ·
+                  Remarriage legal columns: <b>${d.has_divorce_fields ? 'Detected' : 'Pending SQL migration'}</b>
+                </div>
+              </div>
+              <div class="grid-2" style="margin-top:0">
+                ${sites.map(s => `
+                  <form class="panel site-setting-form" data-site-key="${esc(s.key)}">
+                    <div class="panel-head">
+                      <h3><i class="fas fa-globe" style="color:var(--brand)"></i> ${esc(s.displayName || s.name)} (${esc(s.memberIdPrefix)})</h3>
+                      <span class="badge ${s.linkedProjectFound ? 'b-green' : 'b-gray'}">${s.linkedProjectFound ? 'Project Linked' : 'Standalone'}</span>
+                    </div>
+                    <div class="panel-body">
+                      <div class="field"><label>Display Name</label><input name="displayName" value="${esc(s.displayName || s.name)}" required></div>
+                      <div class="form-2">
+                        <div class="field"><label>Support Phone</label><input name="supportPhone" value="${esc(s.supportPhone || '')}"></div>
+                        <div class="field"><label>Support Email</label><input name="supportEmail" type="email" value="${esc(s.supportEmail || '')}"></div>
+                      </div>
+                      <div class="field"><label>Public URL</label><input name="publicUrl" value="${esc(s.publicUrl || '')}"></div>
+                      <div class="form-2" style="margin-top:6px">
+                        <label style="display:flex;align-items:center;gap:8px;font-size:13px"><input type="checkbox" name="registrationsEnabled" ${s.registrationsEnabled !== false ? 'checked' : ''}> Registrations Open</label>
+                        <label style="display:flex;align-items:center;gap:8px;font-size:13px"><input type="checkbox" name="requireKycBeforeContact" ${s.requireKycBeforeContact ? 'checked' : ''}> Require KYC before contact</label>
+                      </div>
+                      <small style="display:block;margin-top:8px;color:var(--muted)">Storage prefix: <code>${esc(s.storagePrefix || '/')}</code> · Dedicated DB: <b>${s.dedicatedSupabaseConfigured ? 'Yes' : 'Shared + Isolated'}</b></small>
+                      <div style="margin-top:12px;text-align:right">
+                        <button type="submit" class="btn btn-sm btn-primary"><i class="fas fa-floppy-disk"></i> Save ${esc(s.memberIdPrefix)} Settings</button>
+                      </div>
+                    </div>
+                  </form>`).join('')}
+              </div>`;
+            $$('.site-setting-form', body).forEach(form => {
+                form.onsubmit = async (e) => {
+                    e.preventDefault();
+                    const sk = form.dataset.siteKey;
+                    try {
+                        await api('/settings/' + encodeURIComponent(sk), {
+                            method: 'PUT',
+                            body: {
+                                displayName: form.elements.displayName.value.trim(),
+                                supportPhone: form.elements.supportPhone.value.trim(),
+                                supportEmail: form.elements.supportEmail.value.trim(),
+                                publicUrl: form.elements.publicUrl.value.trim(),
+                                registrationsEnabled: form.elements.registrationsEnabled.checked,
+                                requireKycBeforeContact: form.elements.requireKycBeforeContact.checked
+                            }
+                        });
+                        toast('Settings saved for ' + sk);
+                    } catch (err) { toast(err.message, true); }
+                };
+            });
+        } catch (err) {
+            body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+        }
+    }
+
     // ═════════════ Session ═════════════
     async function init() {
         try {
             const me = await api('/me');
-            ROLE = me.role === 'staff' ? 'staff' : 'owner';
-            document.body.classList.add(ROLE === 'staff' ? 'role-staff' : 'role-owner');
+            ROLE = ['owner', 'site_admin', 'staff'].includes(me.role) ? me.role : 'owner';
+            document.body.classList.add('role-' + ROLE);
             $('#adminEmail').textContent = me.name ? `${me.name} · ${me.email}` : me.email;
             $('#adminAvatar').textContent = ((me.name || me.email)[0] || 'A').toUpperCase();
             $('#rolePill').hidden = false;
-            $('#rolePill').innerHTML = ROLE === 'owner' ? '<i class="fas fa-crown"></i> Owner' : '<i class="fas fa-id-badge"></i> Staff';
-            $('#rolePill').className = 'role-pill ' + (ROLE === 'owner' ? 'rp-owner' : 'rp-staff');
+            $('#rolePill').innerHTML = ROLE === 'owner'
+                ? '<i class="fas fa-crown"></i> Owner'
+                : ROLE === 'site_admin'
+                    ? '<i class="fas fa-user-tie"></i> Site Admin'
+                    : '<i class="fas fa-id-badge"></i> Staff';
+            $('#rolePill').className = 'role-pill rp-' + ROLE;
+
+            const switcher = $('#siteSwitcher');
+            const sites = me.sites || [];
+            if (switcher && sites.length) {
+                const opts = [];
+                if (sites.length > 1) opts.push('<option value="all">All Websites (Unified)</option>');
+                sites.forEach(s => opts.push(`<option value="${esc(s.key)}">${esc(s.name)} (${esc(s.memberIdPrefix)})</option>`));
+                switcher.innerHTML = opts.join('');
+                const allowedKeys = sites.map(s => s.key);
+                if (ACTIVE_SITE === 'all' && allowedKeys.length === 1) ACTIVE_SITE = allowedKeys[0];
+                else if (ACTIVE_SITE !== 'all' && !allowedKeys.includes(ACTIVE_SITE)) ACTIVE_SITE = allowedKeys.length > 1 ? 'all' : allowedKeys[0];
+                switcher.value = ACTIVE_SITE;
+                window.__ACTIVE_ADMIN_SITE = ACTIVE_SITE;
+                localStorage.setItem('vm_admin_site', ACTIVE_SITE);
+                const labelEl = $('#sideSiteLabel');
+                if (labelEl) labelEl.textContent = ACTIVE_SITE === 'all' ? 'All 3 Websites' : (SITE_INFO[ACTIVE_SITE]?.name || ACTIVE_SITE);
+
+                switcher.onchange = () => {
+                    ACTIVE_SITE = switcher.value;
+                    window.__ACTIVE_ADMIN_SITE = ACTIVE_SITE;
+                    localStorage.setItem('vm_admin_site', ACTIVE_SITE);
+                    if (labelEl) labelEl.textContent = ACTIVE_SITE === 'all' ? 'All 3 Websites' : (SITE_INFO[ACTIVE_SITE]?.name || ACTIVE_SITE);
+                    show(currentView);
+                };
+            }
+
             if (ROLE === 'staff') {
                 $('.side-brand small').textContent = 'Staff panel';
                 $('#staffWelcome').innerHTML = `<i class="fas fa-hand-sparkles"></i><div><b>Welcome${me.name ? ', ' + esc(me.name) : ''}!</b><span>Use the quick buttons below or the menu on the left. Revenue and transaction details are kept with the owner.</span></div>`;
-                // Simple staff dashboard: only quick actions, counts and today's lists
-                const keep = new Set(['staffWelcome', 'quickActions', 'stats']);
+                const keep = new Set(['staffWelcome', 'quickActions', 'stats', 'siteOverviewSection']);
                 [...$('#view-dashboard').children].forEach(el => {
                     if (keep.has(el.id) || el.querySelector('#todayList')) return;
                     el.hidden = true; el.classList.add('owner-only');
                 });
             }
         } catch (_) { return; }
+
+        document.addEventListener('click', (e) => {
+            const sw = e.target.closest('[data-switch-site]');
+            if (!sw) return;
+            const targetSite = sw.dataset.switchSite;
+            const switcher = $('#siteSwitcher');
+            if (switcher && targetSite) {
+                ACTIVE_SITE = targetSite;
+                window.__ACTIVE_ADMIN_SITE = ACTIVE_SITE;
+                localStorage.setItem('vm_admin_site', ACTIVE_SITE);
+                switcher.value = ACTIVE_SITE;
+                const labelEl = $('#sideSiteLabel');
+                if (labelEl) labelEl.textContent = SITE_INFO[ACTIVE_SITE]?.name || ACTIVE_SITE;
+                show('dashboard');
+            }
+        });
+
         refreshCredBadge();
         api('/stats').then(s => { updateKycBadge(s.pending_kyc); updateEnquiryBadge(s.new_enquiries); }).catch(() => {});
         const v = location.hash.slice(1);
         show(titles[v] ? v : 'dashboard');
-        // Keep an eye on the session so an expired one sends the admin to the login page
         setInterval(() => api('/me?peek=1').catch(() => {}), 60 * 1000);
     }
     init();

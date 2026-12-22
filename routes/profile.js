@@ -2,6 +2,8 @@ const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const limits = require('../middleware/limits');
+const { detectSchemaColumns, applySiteFilter, profileBelongsToSite } = require('../lib/site-isolation');
+const siteConfig = require('../config/site');
 
 // Timeout constants
 const TIMEOUT_MS = {
@@ -36,7 +38,8 @@ router.get('/browse-uploaded', requireAuth, async (req, res) => {
 
         // 2. Query for uploaded profiles of opposite gender
         // is_managed=true indicates admin-curated profiles
-        let query = supabaseAdmin
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
                 id, member_id, full_name, gender,
@@ -46,7 +49,7 @@ router.get('/browse-uploaded', requireAuth, async (req, res) => {
             `)
             .eq('is_blocked', false)
             .eq('is_managed', true)
-            .neq('id', req.userId);
+            .neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
 
         if (targetGender) {
             // Flexible matching but avoid matching "Female" when searching for "Male"
@@ -62,10 +65,10 @@ router.get('/browse-uploaded', requireAuth, async (req, res) => {
         if (error) throw error;
 
         // 3. Fetch from offline_members as well
-        let offlineQuery = supabaseAdmin
+        let offlineQuery = applySiteFilter(supabaseAdmin
             .from('offline_members')
             .select('*')
-            .eq('status', 'active');
+            .eq('status', 'active'), schema.hasSiteKey, siteConfig.siteKey, 'offline_members');
         
         if (targetGender) {
             offlineQuery = offlineQuery.ilike('gender', `${targetGender}%`);
@@ -126,8 +129,9 @@ router.get('/public', async (req, res) => {
         const limit = Math.min(parseInt(req.query.limit) || 200, 200);
 
         // 1. Fetch from profiles table
+        const schema = await detectSchemaColumns(supabaseAdmin);
         const { data: dbProfiles, error } = await withTimeout(
-            supabaseAdmin
+            applySiteFilter(supabaseAdmin
                 .from('profiles')
                 .select(`
                     id, member_id, full_name, gender,
@@ -138,7 +142,7 @@ router.get('/public', async (req, res) => {
                 .eq('is_blocked', false)
                 .not('full_name', 'is', null)
                 .limit(limit)
-                .order('created_at', { ascending: false }),
+                .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles'),
             TIMEOUT_MS.QUERY,
             'getPublicProfiles'
         );
@@ -172,11 +176,11 @@ router.get('/public', async (req, res) => {
         // 2. If count is small, fetch active offline_members as well
         if (profiles.length < limit) {
             const { data: offlineData } = await withTimeout(
-                supabaseAdmin
+                applySiteFilter(supabaseAdmin
                     .from('offline_members')
                     .select('*')
                     .eq('status', 'active')
-                    .limit(limit - profiles.length),
+                    .limit(limit - profiles.length), schema.hasSiteKey, siteConfig.siteKey, 'offline_members'),
                 TIMEOUT_MS.QUERY,
                 'getPublicOfflineProfiles'
             );
@@ -394,7 +398,8 @@ router.get('/matches', requireAuth, async (req, res) => {
             else if (g.includes('female')) targetGender = 'Male';
         }
 
-        let query = supabaseAdmin.from('profiles').select('*').eq('is_blocked', false).neq('id', req.userId);
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let query = applySiteFilter(supabaseAdmin.from('profiles').select('*').eq('is_blocked', false).neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
         if (targetGender) query = query.ilike('gender', targetGender);
 
         const { data, error } = await withTimeout(query.limit(50), TIMEOUT_MS.QUERY, 'getMatches');
@@ -426,10 +431,11 @@ router.get(['/get-contact/:member_id', '/:member_id/contact'], requireAuth, asyn
         if (!member_id) return res.status(400).json({ success: false, message: 'Member ID required' });
 
         // 1. Fetch profile from profiles table first
-        let { data: profile } = await supabaseAdmin
+        const schema = await detectSchemaColumns(supabaseAdmin);
+        let { data: profile } = await applySiteFilter(supabaseAdmin
             .from('profiles')
-            .select('id, member_id, full_name, mobile_number, email_address, is_managed')
-            .eq('member_id', member_id)
+            .select(`id, member_id, full_name, mobile_number, email_address, is_managed${schema.hasSiteKey ? ', site_key' : ''}`)
+            .eq('member_id', member_id), schema.hasSiteKey, siteConfig.siteKey, 'profiles')
             .maybeSingle();
 
         let isOffline = false;
@@ -437,10 +443,10 @@ router.get(['/get-contact/:member_id', '/:member_id/contact'], requireAuth, asyn
 
         if (!profile) {
             // Check offline_members
-            const { data: offlineTemp } = await supabaseAdmin
+            const { data: offlineTemp } = await applySiteFilter(supabaseAdmin
                 .from('offline_members')
                 .select('id, member_id, full_name, phone, whatsapp, status')
-                .eq('member_id', member_id)
+                .eq('member_id', member_id), schema.hasSiteKey, siteConfig.siteKey, 'offline_members')
                 .maybeSingle();
 
             if (offlineTemp) {
@@ -710,6 +716,10 @@ router.get('/:member_id', requireAuth, async (req, res) => {
         } else {
             finalProfile = data;
             targetId = finalProfile.id;
+        }
+
+        if (!profileBelongsToSite(finalProfile, siteConfig.siteKey)) {
+            return res.status(404).json({ error: 'Profile not found' });
         }
 
         // Fetch viewer's plan and stats
