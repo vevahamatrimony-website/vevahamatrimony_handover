@@ -1169,7 +1169,8 @@
             ['native_place', 'Native Place'], ['mother_tongue', 'Mother Tongue', 'select', O('mother_tongue')],
             ['caste', 'Caste', 'select', O('caste')],
             ['caste_other', 'Caste (if Other)', 'text', null, false, null, { field: 'caste', in: ['Other', 'other'] }],
-            ['subcaste', 'Subcaste'],
+            ['subcaste', 'Subcaste', 'select', [{ value: '', label: '— Select Subcaste —' }]],
+            ['subcaste_other', 'Subcaste (if Other)', 'text', null, false, null, { field: 'subcaste', in: ['Other', 'other'] }],
             ['doc_horoscope', 'Horoscope / Jathagam (photo or PDF)', 'doc', 'horoscope_path'],
             ['hide_horoscope', 'Lock horoscope (make private)', 'checkbox'],
             ['preferred_horoscope_matching', 'Horoscope Matching', 'select', [{ value: '', label: 'Any' }, ...O('preferred_horoscope_matching').slice(1)]],
@@ -1472,6 +1473,28 @@
             });
         });
         form.addEventListener('change', applyConds); applyConds();
+        if (source === 'live' && form.elements.subcaste && typeof window.populateSubcasteSelect === 'function') {
+            const siteEl = form.elements.site_key, casteEl = form.elements.caste, subEl = form.elements.subcaste, relEl = form.elements.religion;
+            const syncSubcaste = (preserveVal) => {
+                const sk = (siteEl && siteEl.value) || p.site_key || (typeof ACTIVE_SITE !== 'undefined' ? ACTIVE_SITE : '') || '';
+                const isVish = sk === 'vishvakarma';
+                if (isVish && casteEl && casteEl.value !== 'Vishwakarma') casteEl.value = 'Vishwakarma';
+                if (isVish && relEl && !relEl.value) relEl.value = 'Hindu';
+                const cv = (casteEl && casteEl.value) || (form.elements.caste_other && form.elements.caste_other.value) || '';
+                window.populateSubcasteSelect(subEl, cv, preserveVal !== undefined ? preserveVal : subEl.value, {
+                    isVishwakarmaSite: isVish,
+                    preserveUnknown: isEdit,
+                    placeholder: '—'
+                });
+                applyConds();
+            };
+            syncSubcaste(p.subcaste || '');
+            initial.subcaste = subEl.value;
+            if (casteEl) initial.caste = casteEl.value;
+            if (relEl) initial.religion = relEl.value;
+            if (siteEl) siteEl.addEventListener('change', () => syncSubcaste(isEdit ? undefined : ''));
+            if (casteEl) casteEl.addEventListener('change', () => syncSubcaste(''));
+        }
         // Choosing a plan fills in the expiry date from that package's validity period
         if (source === 'live' && form.elements.plan_name && form.elements.plan_expiry_date) {
             const planEl = form.elements.plan_name, expEl = form.elements.plan_expiry_date, statusEl = form.elements.membership_status;
@@ -1673,6 +1696,8 @@
                 if (!isEdit && el.value === '') return;
                 body[el.name] = el.value.trim();
             });
+            if (body.subcaste === 'Other' && body.subcaste_other) body.subcaste = body.subcaste_other;
+            delete body.subcaste_other;
             ['hide_photo', 'hide_horoscope', 'is_managed', 'is_manually_online', 'preferred_match_horoscope', 'preferred_star_match'].forEach(k => { if (k in body) body[k] = body[k] === 'true'; });
             if (!isEdit) ['preferred_match_horoscope', 'preferred_star_match'].forEach(k => { if (body[k] === false) delete body[k]; }); // unticked = nothing to save
             const file = form.elements.photo.files[0];

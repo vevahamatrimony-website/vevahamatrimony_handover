@@ -919,7 +919,9 @@ router.post('/members/:source', requireAdmin, async (req, res) => {
                 state: req.body.state || null,
                 religion: targetSite === 'vishvakarma' ? 'Hindu' : (req.body.religion || 'Hindu'),
                 caste: targetSite === 'vishvakarma' ? 'Vishwakarma' : (req.body.caste || null),
-                subcaste: req.body.subcaste || null,
+                subcaste: (req.body.subcaste === 'Other' && (req.body.subcaste_other || req.body.subcasteOther))
+                    ? String(req.body.subcaste_other || req.body.subcasteOther).trim()
+                    : (req.body.subcaste || null),
                 rasi: req.body.rasi || null,
                 star: req.body.star || null,
                 plan_name: req.body.plan_name || 'free',
@@ -987,6 +989,11 @@ router.put('/members/:source/:id', requireAdmin, async (req, res) => {
         const db = ctx.db;
         const schema = await detectSchemaColumns(db);
         let updates = { ...req.body };
+        if (updates.subcaste === 'Other' && (updates.subcaste_other || updates.subcasteOther)) {
+            updates.subcaste = String(updates.subcaste_other || updates.subcasteOther).trim();
+        }
+        delete updates.subcaste_other;
+        delete updates.subcasteOther;
 
         const rawMobile = updates.mobile_number || updates.phone || updates.mobile;
         if (rawMobile !== undefined) {
