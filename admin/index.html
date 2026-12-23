@@ -257,10 +257,19 @@
         </section>
 
         <section class="content" id="view-packages" hidden>
-            <div class="panel" style="margin-bottom:16px"><div class="panel-body" style="font-size:13px;color:#4b5563;line-height:1.7">
-                Edit prices and details of each package. Changes show on the website and are charged at checkout within about a minute.
-                <b>Members who already paid keep their plan and expiry date.</b> Prices are entered without GST — 18% GST is added automatically.
-            </div></div>
+            <div class="panel" style="margin-bottom:16px">
+                <div class="panel-body" style="font-size:13px;color:#4b5563;line-height:1.7;display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between">
+                    <div style="flex:1;min-width:240px">
+                        Edit prices and details of each package. Changes show on the website and are charged at checkout immediately.
+                        <b>Members who already paid keep their plan and expiry date.</b>
+                        <span id="pkgPricingNote">Prices shown are final payable amounts (GST is currently OFF).</span>
+                    </div>
+                    <label class="owner-only" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:#fff8fb;cursor:pointer;font-weight:600;color:#111827">
+                        <input type="checkbox" id="pkgGstToggle" style="width:18px;height:18px;accent-color:#db2777;cursor:pointer">
+                        <span>Enable 18% GST on plans &amp; invoices</span>
+                    </label>
+                </div>
+            </div>
             <div class="pkg-grid" id="pkgGrid"><div class="loading">Loading…</div></div>
             <div class="panel" style="margin-top:16px">
                 <div class="panel-head"><h3><i class="fas fa-clock-rotate-left" style="color:var(--brand)"></i> Change history</h3></div>
@@ -420,11 +429,11 @@
                         <select id="paySource"><option value="all">Razorpay + manual</option><option value="razorpay">Razorpay only</option><option value="manual">Manual only</option></select>
                         <select id="payMethod"><option value="all">All methods</option></select>
                         <input type="search" id="paySearch" placeholder="Search member, mobile, payment / order ID…">
-                        <button class="btn btn-success" id="payExport"><i class="fas fa-file-excel"></i> Export Excel (GST)</button>
+                        <button class="btn btn-success" id="payExport"><i class="fas fa-file-excel"></i> Export Excel</button>
                     </div>
                     <div class="summary-row" id="payTotals"></div>
                     <div class="table-wrap"><table>
-                        <thead><tr><th>Date</th><th>Member</th><th>Plan</th><th style="text-align:right">Amount</th><th style="text-align:right">Taxable / GST</th><th>Method</th><th>Status</th><th>Payment ID / Order ID</th><th style="text-align:center">Invoice</th><th></th></tr></thead>
+                        <thead><tr><th>Date</th><th>Member</th><th>Plan</th><th style="text-align:right">Amount</th><th style="text-align:right" id="payGstColHead" hidden>Taxable / GST</th><th>Method</th><th>Status</th><th>Payment ID / Order ID</th><th style="text-align:center">Invoice</th><th></th></tr></thead>
                         <tbody id="payRows"></tbody>
                     </table></div>
                     <div class="pager"><span id="payPagerInfo"></span><div><button class="btn btn-sm" id="payPrev">‹ Prev</button> <button class="btn btn-sm" id="payNext">Next ›</button></div></div>

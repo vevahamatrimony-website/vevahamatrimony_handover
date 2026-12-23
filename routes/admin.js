@@ -40,34 +40,36 @@ const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted, getUserPriv
 // ══════════════════════════════════════════════════════════════
 function defaultPackagesTemplate() {
     return loadSiteJson('vevaha', 'packages.json', {
+        gst_enabled: false,
+        gst_rate: 0.18,
         packages: {
             silver: {
                 key: 'silver', name: 'Silver Plan', short_name: 'Silver', base_price: 999, duration_days: 30, duration_label: '1 Month',
                 tagline: 'Kickstart your matrimony journey', description: 'Kickstart your search with 15 contact views, profile verification, and intelligent recommendations.',
                 badge: '', auto_renew: true, available: true, contact_views: 15, messages_per_day: 15,
                 features: [{ text: 'Profile Verification', included: true }, { text: '15 Contact Views', included: true, bold: true }, { text: '15 Messages / Day', included: true }],
-                gst_rate: 0.18, total_price: 1179, gst_amount: 180
+                gst_rate: 0.18, total_price: 999, gst_amount: 0
             },
             gold: {
                 key: 'gold', name: 'Gold Plan', short_name: 'Gold', base_price: 1999, duration_days: 90, duration_label: '3 Months',
                 tagline: 'Perfect for serious seekers', description: 'Perfect for serious seekers who want messaging access and extended reach for 3 months.',
                 badge: 'Popular', auto_renew: false, available: true, contact_views: 30, messages_per_day: 10,
                 features: [{ text: 'Profile Verification', included: true }, { text: '30 Contact Views', included: true, bold: true }, { text: '10 Messages / Day', included: true }],
-                gst_rate: 0.18, total_price: 2359, gst_amount: 360
+                gst_rate: 0.18, total_price: 1999, gst_amount: 0
             },
             diamond: {
                 key: 'diamond', name: 'Diamond Plan', short_name: 'Diamond', base_price: 3999, duration_days: 180, duration_label: '6 Months',
                 tagline: 'Premium visibility with calls', description: 'Unlock unlimited messaging, calls, and concierge guidance for six months of premium visibility.',
                 badge: 'Recommended', auto_renew: false, available: true, contact_views: 50, messages_per_day: null,
                 features: [{ text: 'Profile Verification', included: true }, { text: '50 Contact Views', included: true, bold: true }, { text: 'Unlimited Messages', included: true }, { text: 'Voice & Video Calls', included: true }],
-                gst_rate: 0.18, total_price: 4719, gst_amount: 720
+                gst_rate: 0.18, total_price: 3999, gst_amount: 0
             },
             vip: {
                 key: 'vip', name: 'VIP Plan', short_name: 'VIP', base_price: 49999, duration_days: 365, duration_label: '12 Months',
                 tagline: 'Dedicated relationship manager', description: 'A dedicated relationship manager, curated matches and 12 months of priority.',
                 badge: 'VIP', auto_renew: false, available: true, contact_views: null, messages_per_day: null,
                 features: [{ text: 'Relationship Manager', included: true, icon: 'fa-user-check' }, { text: 'Unlimited Contacts', included: true, icon: 'fa-infinity' }, { text: 'Personal Match Making', included: true, icon: 'fa-heart' }],
-                gst_rate: 0.18, total_price: 58999, gst_amount: 9000
+                gst_rate: 0.18, total_price: 49999, gst_amount: 0
             }
         },
         active_members: { silver: 0, gold: 0, diamond: 0, vip: 0 }
@@ -1732,18 +1734,21 @@ router.get('/ledger', requireSiteOwner, async (req, res) => {
             );
         }
 
+        const pkgCfg = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
+        const gstEnabled = !!pkgCfg.gst_enabled;
+
         const total = items.length;
         const paidItems = items.filter(x => x.status === 'paid' || x.status === 'captured');
         const totalAmt = paidItems.reduce((s, r) => s + Number(r.amount || 0), 0);
-        const totalBase = Math.round((totalAmt / 1.18) * 100) / 100;
-        const totalGst = Math.round((totalAmt - totalBase) * 100) / 100;
+        const totalBase = gstEnabled ? Math.round((totalAmt / 1.18) * 100) / 100 : totalAmt;
+        const totalGst = gstEnabled ? Math.round((totalAmt - totalBase) * 100) / 100 : 0;
 
         const methods = [...new Set(items.map(x => x.method || 'upi').filter(Boolean))];
         const offset = (page - 1) * limit;
         const rows = items.slice(offset, offset + limit).map(r => {
             const amt = Number(r.amount || 0);
-            const base = Math.round((amt / 1.18) * 100) / 100;
-            const gst = Math.round((amt - base) * 100) / 100;
+            const base = gstEnabled ? Math.round((amt / 1.18) * 100) / 100 : amt;
+            const gst = gstEnabled ? Math.round((amt - base) * 100) / 100 : 0;
             return {
                 id: r.id,
                 site_key: r._site,
@@ -1776,6 +1781,7 @@ router.get('/ledger', requireSiteOwner, async (req, res) => {
             limit,
             pages: Math.max(1, Math.ceil(total / limit)),
             methods,
+            gst_enabled: gstEnabled,
             totals: {
                 count: total,
                 paid_count: paidItems.length,
@@ -1867,10 +1873,12 @@ router.get('/ledger/report', requireSiteOwner, async (req, res) => {
         const fyStart = `${fyStartYear}-04-01`;
         const fyEnd = `${fyStartYear + 1}-03-31`;
 
+        const pkgCfg = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
+        const gstEnabled = !!pkgCfg.gst_enabled;
         const summarize = (arr) => {
             const amount = arr.reduce((s, p) => s + Number(p.amount || 0), 0);
-            const base = Math.round((amount / 1.18) * 100) / 100;
-            return { count: arr.length, amount, base, gst: Math.round((amount - base) * 100) / 100 };
+            const base = gstEnabled ? Math.round((amount / 1.18) * 100) / 100 : amount;
+            return { count: arr.length, amount, base, gst: gstEnabled ? Math.round((amount - base) * 100) / 100 : 0 };
         };
 
         const months = Array.from({ length: 12 }, (_, idx) => {
@@ -1907,6 +1915,7 @@ router.get('/ledger/report', requireSiteOwner, async (req, res) => {
         res.json({
             year,
             years: [...yearsSet].sort((a, b) => b - a),
+            gst_enabled: gstEnabled,
             all_time: summarize(paid),
             this_month: summarize(paid.filter(p => (p.created_at || '').startsWith(monthPrefix))),
             financial_year: {
@@ -1929,12 +1938,21 @@ router.get('/ledger/export', requireSiteOwner, async (req, res) => {
         if (!ctx) return;
         const payments = await loadScopedPayments(ctx);
 
-        let csv = 'Website,Payment ID,Member ID,Member Name,Order ID,Plan,Amount,Taxable,GST 18%,Currency,Status,Method,Created At\n';
+        const pkgCfg = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
+        const gstEnabled = !!pkgCfg.gst_enabled;
+
+        let csv = gstEnabled
+            ? 'Website,Payment ID,Member ID,Member Name,Order ID,Plan,Amount,Taxable,GST 18%,Currency,Status,Method,Created At\n'
+            : 'Website,Payment ID,Member ID,Member Name,Order ID,Plan,Amount,Currency,Status,Method,Created At\n';
         payments.forEach(p => {
             const amt = Number(p.amount || 0);
-            const base = (amt / 1.18).toFixed(2);
-            const gst = (amt - Number(base)).toFixed(2);
-            csv += `"${SITES[p._site]?.name || p._site}","${p.razorpay_payment_id || p.id}","${p._user?.member_id || ''}","${p._user?.full_name || ''}","${p.razorpay_order_id || ''}","${p.plan_name}","${amt}","${base}","${gst}","${p.currency || 'INR'}","${p.status}","${p.method || ''}","${p.created_at}"\n`;
+            if (gstEnabled) {
+                const base = (amt / 1.18).toFixed(2);
+                const gst = (amt - Number(base)).toFixed(2);
+                csv += `"${SITES[p._site]?.name || p._site}","${p.razorpay_payment_id || p.id}","${p._user?.member_id || ''}","${p._user?.full_name || ''}","${p.razorpay_order_id || ''}","${p.plan_name}","${amt}","${base}","${gst}","${p.currency || 'INR'}","${p.status}","${p.method || ''}","${p.created_at}"\n`;
+            } else {
+                csv += `"${SITES[p._site]?.name || p._site}","${p.razorpay_payment_id || p.id}","${p._user?.member_id || ''}","${p._user?.full_name || ''}","${p.razorpay_order_id || ''}","${p.plan_name}","${amt}","${p.currency || 'INR'}","${p.status}","${p.method || ''}","${p.created_at}"\n`;
+            }
         });
 
         res.setHeader('Content-Type', 'text/csv');
@@ -2182,7 +2200,34 @@ router.get('/packages', requireAdmin, (req, res) => {
     const ctx = resolveSiteContext(req, res);
     if (!ctx) return;
     const pkgData = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
-    res.json({ ...pkgData, site_key: ctx.effectiveSite });
+    res.json({ ...pkgData, gst_enabled: !!pkgData.gst_enabled, site_key: ctx.effectiveSite });
+});
+
+router.post('/packages/gst-toggle', requireSiteOwner, (req, res) => {
+    const ctx = resolveSiteContext(req, res);
+    if (!ctx) return;
+    const enabled = req.body?.gst_enabled === true || req.body?.gst_enabled === 'true';
+    const sitesToUpdate = ctx.siteKey === 'all' ? (ctx.allowedSites || ALL_SITE_KEYS) : [ctx.effectiveSite];
+
+    let latestPkgData = null;
+    for (const sk of sitesToUpdate) {
+        const pkgData = loadSiteJson(sk, 'packages.json', defaultPackagesTemplate());
+        pkgData.gst_enabled = enabled;
+        pkgData.gst_rate = 0.18;
+        for (const k of Object.keys(pkgData.packages || {})) {
+            const base = Number(pkgData.packages[k].base_price || 0);
+            const total = enabled ? Math.round(base * 1.18) : base;
+            pkgData.packages[k].gst_rate = 0.18;
+            pkgData.packages[k].gst_amount = total - base;
+            pkgData.packages[k].total_price = total;
+        }
+        saveSiteJson(sk, 'packages.json', pkgData);
+        recordAudit({ admin: req.adminUser, site: sk, action: 'gst_toggled', detail: enabled ? 'GST Enabled (18%)' : 'GST Disabled (flat pricing)' });
+        if (sk === ctx.effectiveSite) latestPkgData = pkgData;
+    }
+
+    const out = latestPkgData || loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
+    res.json({ success: true, gst_enabled: !!out.gst_enabled, packages: out.packages });
 });
 
 router.put('/packages/:key', requireSiteOwner, (req, res) => {
@@ -2192,8 +2237,9 @@ router.put('/packages/:key', requireSiteOwner, (req, res) => {
     const pkgData = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
     if (!pkgData.packages[key]) return res.status(404).json({ error: 'Package not found' });
 
+    const gstEnabled = !!pkgData.gst_enabled;
     const basePrice = Number(req.body.base_price ?? pkgData.packages[key].base_price);
-    const totalPrice = Math.round(basePrice * 1.18);
+    const totalPrice = gstEnabled ? Math.round(basePrice * 1.18) : basePrice;
     pkgData.packages[key] = {
         ...pkgData.packages[key],
         ...req.body,
@@ -2203,10 +2249,30 @@ router.put('/packages/:key', requireSiteOwner, (req, res) => {
     };
     saveSiteJson(ctx.effectiveSite, 'packages.json', pkgData);
     recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: 'package_updated', detail: `${key} -> ₹${totalPrice}` });
-    res.json({ success: true, package: pkgData.packages[key] });
+    res.json({ success: true, gst_enabled: gstEnabled, package: pkgData.packages[key] });
 });
 
-router.post('/packages/:key/reset', requireSiteOwner, (req, res) => res.json({ success: true }));
+router.post('/packages/:key/reset', requireSiteOwner, (req, res) => {
+    const ctx = resolveSiteContext(req, res);
+    if (!ctx) return;
+    const { key } = req.params;
+    const pkgData = loadSiteJson(ctx.effectiveSite, 'packages.json', defaultPackagesTemplate());
+    const defPkg = pkgData.defaults?.[key];
+    if (!defPkg) return res.status(404).json({ error: 'Package default not found' });
+    const gstEnabled = !!pkgData.gst_enabled;
+    const basePrice = Number(defPkg.base_price || 0);
+    const totalPrice = gstEnabled ? Math.round(basePrice * 1.18) : basePrice;
+    pkgData.packages[key] = {
+        key,
+        ...defPkg,
+        gst_rate: 0.18,
+        gst_amount: totalPrice - basePrice,
+        total_price: totalPrice
+    };
+    saveSiteJson(ctx.effectiveSite, 'packages.json', pkgData);
+    recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: 'package_reset', detail: key });
+    res.json({ success: true, gst_enabled: gstEnabled, package: pkgData.packages[key] });
+});
 router.get('/packages/history', requireSiteOwner, (req, res) => res.json({ history: [], rows: [] }));
 
 // ══════════════════════════════════════════════════════════════

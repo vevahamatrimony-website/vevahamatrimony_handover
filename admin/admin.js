@@ -1487,7 +1487,7 @@
               <label class="plan-pay-head"><input type="checkbox" id="ppOn"> <i class="fas fa-indian-rupee-sign"></i> Payment received for this plan</label>
               <div class="plan-pay-body" id="ppBody">
                 <div class="form-2">
-                  <div class="field"><label>Amount paid (₹, incl. GST) *</label><input id="ppAmount" type="number" min="1" step="0.01"></div>
+                  <div class="field"><label>Amount paid (${GST_ENABLED ? '₹, incl. GST' : '₹'}) *</label><input id="ppAmount" type="number" min="1" step="0.01"></div>
                   <div class="field"><label>Mode of payment *</label><select id="ppMethod">${['cash', 'upi', 'card', 'bank_transfer', 'cheque', 'other'].map(m => `<option value="${m}">${methodLabel(m)}</option>`).join('')}</select></div>
                   <div class="field"><label>Payment date *</label><input id="ppDate" type="date" value="${ymd(new Date())}" max="${ymd(new Date())}"></div>
                   <div class="field"><label>Reference (UPI / cheque / txn no.)</label><input id="ppRef" maxlength="120"></div>
@@ -1497,7 +1497,16 @@
               </div>`;
             planEl.closest('.form-grid').appendChild(payBox);
             const ppOn = $('#ppOn', payBox), ppBody = $('#ppBody', payBox), ppAmount = $('#ppAmount', payBox);
-            const ppGst = () => { const t = Number(ppAmount.value) || 0, base = t / 1.18; $('#ppGst', payBox).textContent = t ? `Taxable value ₹${base.toFixed(2)} + GST 18% ₹${(t - base).toFixed(2)} · an invoice is created when you save` : ''; };
+            const ppGst = () => {
+                const t = Number(ppAmount.value) || 0;
+                if (!t) { $('#ppGst', payBox).textContent = ''; return; }
+                if (GST_ENABLED) {
+                    const base = t / 1.18;
+                    $('#ppGst', payBox).textContent = `Taxable value ₹${base.toFixed(2)} + GST 18% ₹${(t - base).toFixed(2)} · an invoice is created when you save`;
+                } else {
+                    $('#ppGst', payBox).textContent = 'An invoice is created when you save';
+                }
+            };
             ppAmount.addEventListener('input', ppGst);
             const syncPay = (planChanged) => {
                 const paid = planEl.value !== 'free';
@@ -1731,8 +1740,14 @@
     let pkgData = null;
 
     /** Keep the manual-payment form prices/durations in step with the packages. */
-    function syncPlanConstants(pk) {
-        Object.keys(pk).forEach(k => { PLAN_PRICE[k] = pk[k].total_price; PLAN_DAYS[k] = pk[k].duration_days; });
+    function syncPlanConstants(pk, gstEnabled) {
+        if (!pk) return;
+        if (gstEnabled !== undefined) GST_ENABLED = !!gstEnabled;
+        Object.keys(pk).forEach(k => {
+            const base = Number(pk[k].base_price || 0);
+            PLAN_PRICE[k] = GST_ENABLED ? Number(pk[k].total_price || Math.round(base * 1.18)) : base;
+            PLAN_DAYS[k] = pk[k].duration_days;
+        });
     }
 
     async function loadPackages() {
@@ -1740,15 +1755,25 @@
         grid.innerHTML = '<div class="loading">Loading…</div>';
         try {
             pkgData = await api('/packages');
-            syncPlanConstants(pkgData.packages);
+            GST_ENABLED = !!pkgData.gst_enabled;
+            syncPlanConstants(pkgData.packages, GST_ENABLED);
+            const toggleEl = $('#pkgGstToggle');
+            if (toggleEl) toggleEl.checked = GST_ENABLED;
+            const noteEl = $('#pkgPricingNote');
+            if (noteEl) {
+                noteEl.textContent = GST_ENABLED
+                    ? 'GST is ON — 18% GST is added automatically on top of package prices (Silver ₹1,179, Gold ₹2,359, Diamond ₹4,719, VIP ₹58,999).'
+                    : 'GST is OFF — members pay flat package prices (Silver ₹999, Gold ₹1,999, Diamond ₹3,999, VIP ₹49,999) with zero GST on website and invoices.';
+            }
             grid.innerHTML = ['silver', 'gold', 'diamond', 'vip'].map(k => {
                 const p = pkgData.packages[k];
                 const lim = (v) => v == null ? 'Unlimited' : v;
+                const payable = GST_ENABLED ? Number(p.total_price || Math.round(Number(p.base_price) * 1.18)) : Number(p.base_price || 0);
                 return `<div class="pkg-card ${k}">
                     <h3>${esc(p.name)} ${p.badge ? `<span class="badge b-pink">${esc(p.badge)}</span>` : ''}</h3>
                     <small style="color:var(--muted)">${esc(p.tagline || '')}</small>
-                    <div class="pkg-price">${inr(p.base_price)} <small>+ GST</small></div>
-                    <small style="color:var(--muted)">Total ${inr(p.total_price)} incl. GST · ${esc(p.duration_label)} (${p.duration_days} days)</small>
+                    <div class="pkg-price">${inr(p.base_price)}${GST_ENABLED ? ' <small>+ GST</small>' : ''}</div>
+                    <small style="color:var(--muted)">${GST_ENABLED ? `Total ${inr(payable)} incl. GST · ` : ''}${esc(p.duration_label)} (${p.duration_days} days)</small>
                     <ul>${p.features.map(f => `<li class="${f.included ? '' : 'no'}"><i class="fas ${f.included ? 'fa-check' : 'fa-xmark'}" style="width:14px;color:${f.included ? 'var(--green)' : '#d1d5db'}"></i> ${esc(f.text)}</li>`).join('')}</ul>
                     <div class="pkg-meta">
                         Contact views: <b>${lim(p.contact_views)}</b> · Messages/day: <b>${lim(p.messages_per_day)}</b><br>
@@ -1768,6 +1793,27 @@
                 <td>${h.price_from !== undefined ? `Price ${inr(h.price_from)} → <b>${inr(h.price_to)}</b>${h.changed.length > 1 ? ', ' : ''}` : ''}${esc(h.changed.filter(c => c !== 'base_price').map(c => titleCase(c)).join(', '))}</td>
                 <td>${esc(h.by)}</td></tr>`).join('') : '<tr><td colspan="4" class="empty">No changes yet — all packages use their original settings.</td></tr>';
         } catch (_) { $('#pkgHistory').innerHTML = ''; }
+    }
+
+    if ($('#pkgGstToggle')) {
+        $('#pkgGstToggle').addEventListener('change', async (e) => {
+            const nextVal = e.target.checked;
+            const confirmMsg = nextVal
+                ? 'Turning ON 18% GST will show "+ GST" across all 3 websites and charge ₹1,179 (Silver), ₹2,359 (Gold), ₹4,719 (Diamond), ₹58,999 (VIP) + GST invoices.'
+                : 'Turning OFF GST removes all GST wording and calculations across all 3 websites and sets flat prices (₹999 / ₹1,999 / ₹3,999 / ₹49,999).';
+            if (!(await modal({ title: nextVal ? 'Enable 18% GST?' : 'Disable GST?', message: confirmMsg, confirmText: nextVal ? 'Enable GST' : 'Disable GST' }))) {
+                e.target.checked = !nextVal;
+                return;
+            }
+            try {
+                await api('/packages/gst-toggle', { method: 'POST', body: { gst_enabled: nextVal } });
+                toast(nextVal ? '18% GST enabled' : 'GST disabled — flat pricing active');
+                await loadPackages();
+            } catch (err) {
+                e.target.checked = !nextVal;
+                toast(err.message, true);
+            }
+        });
     }
 
     document.addEventListener('click', (e) => {
@@ -1798,7 +1844,7 @@
           <div class="drawer-body">
             <div class="notice error" id="pkgError" hidden></div>
             <div class="section"><h4><i class="fas fa-indian-rupee-sign"></i>Price & duration</h4><div class="form-grid">
-              <div class="field"><label>Price without GST (₹) *</label><input name="base_price" type="number" min="1" step="1" value="${p.base_price}"></div>
+              <div class="field"><label>${GST_ENABLED ? 'Price without GST (₹) *' : 'Package Price (₹) *'}</label><input name="base_price" type="number" min="1" step="1" value="${p.base_price}"></div>
               <div class="field"><label>Duration (days) *</label><input name="duration_days" type="number" min="1" max="3650" value="${p.duration_days}"></div>
               <div class="field" style="grid-column:1/-1"><div class="price-preview" id="pkgPricePreview"></div></div>
               <div class="field"><label>Duration shown to members *</label><input name="duration_label" maxlength="30" value="${esc(p.duration_label)}" placeholder="e.g. 3 Months"></div>
@@ -1835,10 +1881,12 @@
 
         const preview = () => {
             const base = Math.round(Number(form.elements.base_price.value) || 0);
-            const total = Math.round(base * 1.18);
+            const total = GST_ENABLED ? Math.round(base * 1.18) : base;
             const changed = base !== p.base_price;
-            $('#pkgPricePreview').innerHTML = `Members pay <b>${inr(total)}</b> (${inr(base)} + GST ${inr(total - base)})` +
-                (changed ? `<br><span class="warn">Was ${inr(p.total_price)}. New price applies to new purchases only.</span>` : '');
+            $('#pkgPricePreview').innerHTML = (GST_ENABLED
+                ? `Members pay <b>${inr(total)}</b> (${inr(base)} + GST ${inr(total - base)})`
+                : `Members pay <b>${inr(total)}</b> (flat price, no GST)`) +
+                (changed ? `<br><span class="warn">Was ${inr(GST_ENABLED ? p.total_price : p.base_price)}. New price applies to new purchases only.</span>` : '');
         };
         form.elements.base_price.oninput = preview; preview();
 
@@ -1872,8 +1920,10 @@
                 messages_per_day: f.messages_per_day.value === '' ? null : Number(f.messages_per_day.value), features
             };
             if (f.auto_renew) body.auto_renew = f.auto_renew.value === 'true';
+            const newFinal = GST_ENABLED ? Math.round(body.base_price * 1.18) : body.base_price;
+            const oldFinal = GST_ENABLED ? p.total_price : p.base_price;
             if (body.base_price !== p.base_price &&
-                !(await modal({ title: 'Change the price?', message: `${esc(p.name)}: ${inr(p.total_price)} → <b>${inr(Math.round(body.base_price * 1.18))}</b> (incl. GST).<br><br>New purchases are charged the new price. Existing members are not affected.`, confirmText: 'Change price' }))) return;
+                !(await modal({ title: 'Change the price?', message: `${esc(p.name)}: ${inr(oldFinal)} → <b>${inr(newFinal)}</b>${GST_ENABLED ? ' (incl. GST)' : ''}.<br><br>New purchases are charged the new price. Existing members are not affected.`, confirmText: 'Change price' }))) return;
             try {
                 await api(`/packages/${k}`, { method: 'PUT', body });
                 toast(`${body.name} saved`);
@@ -2490,8 +2540,9 @@
     });
 
     // ═════════════ Payments ledger ═════════════
-    const PLAN_PRICE = { silver: 1179, gold: 2359, diamond: 4719, vip: 58999 };
+    const PLAN_PRICE = { silver: 999, gold: 1999, diamond: 3999, vip: 49999 };
     const PLAN_DAYS = { silver: 30, gold: 90, diamond: 180, vip: 365 };
+    let GST_ENABLED = false;
     const METHOD_LABEL = { cash: 'Cash', upi: 'UPI', card: 'Card', bank_transfer: 'Bank transfer', cheque: 'Cheque', other: 'Other', netbanking: 'Net banking', wallet: 'Wallet', emi: 'EMI' };
     const methodLabel = (m) => METHOD_LABEL[m] || titleCase(m || '—');
     const inr2 = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -2534,12 +2585,13 @@
     async function loadPayStats() {
         try {
             const r = await api('/ledger/report');
+            GST_ENABLED = !!r.gst_enabled;
             const card = (label, v, sub, icon, color) => `<div class="stat" style="cursor:default"><div class="stat-top"><div class="stat-label">${label}</div><div class="stat-icon ${color}"><i class="fas ${icon}"></i></div></div><div class="stat-value">${v}</div><div class="stat-sub">${sub}</div></div>`;
             $('#payStats').innerHTML = [
-                card('Total revenue (all time)', inr(r.all_time.amount), `${r.all_time.count} paid · GST ${inr(r.all_time.gst)}`, 'fa-indian-rupee-sign', 'c-green'),
-                card('This month', inr(r.this_month.amount), `Taxable ${inr(r.this_month.base)} · GST ${inr(r.this_month.gst)}`, 'fa-calendar-day', 'c-blue'),
-                card(esc(r.financial_year.label), inr(r.financial_year.amount), `GST ${inr(r.financial_year.gst)}`, 'fa-landmark', 'c-violet'),
-                card(`Calendar ${r.year}`, inr(r.year_total.amount), `GST ${inr(r.year_total.gst)}`, 'fa-chart-line', 'c-pink')
+                card('Total revenue (all time)', inr(r.all_time.amount), `${r.all_time.count} paid` + (GST_ENABLED ? ` · GST ${inr(r.all_time.gst)}` : ''), 'fa-indian-rupee-sign', 'c-green'),
+                card('This month', inr(r.this_month.amount), GST_ENABLED ? `Taxable ${inr(r.this_month.base)} · GST ${inr(r.this_month.gst)}` : `${r.this_month.count} paid transactions`, 'fa-calendar-day', 'c-blue'),
+                card(esc(r.financial_year.label), inr(r.financial_year.amount), GST_ENABLED ? `GST ${inr(r.financial_year.gst)}` : `${r.financial_year.count} paid`, 'fa-landmark', 'c-violet'),
+                card(`Calendar ${r.year}`, inr(r.year_total.amount), GST_ENABLED ? `GST ${inr(r.year_total.gst)}` : `${r.year_total.count} paid`, 'fa-chart-line', 'c-pink')
             ].join('');
         } catch (err) { $('#payStats').innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
     }
@@ -2556,30 +2608,36 @@
 
     async function loadLedger() {
         const tbody = $('#payRows');
-        tbody.innerHTML = '<tr><td colspan="10" class="loading">Loading…</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="${GST_ENABLED ? 10 : 9}" class="loading">Loading…</td></tr>`;
         try {
             const d = await api('/ledger?' + payParams({ page: pay.page, limit: 25 }));
+            GST_ENABLED = !!d.gst_enabled;
+            const gstHead = $('#payGstColHead');
+            if (gstHead) gstHead.hidden = !GST_ENABLED;
+            const expBtn = $('#payExport');
+            if (expBtn) expBtn.innerHTML = `<i class="fas fa-file-excel"></i> Export Excel${GST_ENABLED ? ' (GST)' : ''}`;
             pay.rows = d.rows;
             const cur = $('#payMethod').value;
             $('#payMethod').innerHTML = '<option value="all">All methods</option>' + [...new Set([...Object.keys(METHOD_LABEL), ...d.methods])].map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(methodLabel(m))}</option>`).join('');
             const t = d.totals;
             $('#payTotals').innerHTML = `
                 <span class="pill c-gray">Transactions: <b>${t.count}</b> (${t.paid_count} paid)</span>
-                <span class="pill c-green">Collected: <b>${inr2(t.amount)}</b></span>
+                <span class="pill c-green">Collected: <b>${inr2(t.amount)}</b></span>` +
+                (GST_ENABLED ? `
                 <span class="pill c-blue">Taxable value: <b>${inr2(t.base)}</b></span>
-                <span class="pill c-amber">GST 18%: <b>${inr2(t.gst)}</b> <small>(CGST ${inr2(t.cgst)} + SGST ${inr2(t.sgst)})</small></span>`;
+                <span class="pill c-amber">GST 18%: <b>${inr2(t.gst)}</b> <small>(CGST ${inr2(t.cgst)} + SGST ${inr2(t.sgst)})</small></span>` : '');
             tbody.innerHTML = d.rows.length ? d.rows.map(r => `<tr>
                 <td style="white-space:nowrap">${fmtDateTime(r.created_at)}</td>
                 <td>${r.name ? `<b>${esc(r.name)}</b><br><small style="color:var(--muted)">${esc(r.member_id || '')}${r.mobile ? ' · ' + esc(r.mobile) : ''}</small>` : '<small style="color:var(--muted)">Member deleted</small>'}</td>
                 <td>${esc(titleCase(r.plan))}</td>
                 <td class="num"><b>${inr2(r.amount)}</b></td>
-                <td class="num"><small>${inr2(r.base)}<br>+ ${inr2(r.gst)}</small></td>
+                ${GST_ENABLED ? `<td class="num"><small>${inr2(r.base)}<br>+ ${inr2(r.gst)}</small></td>` : ''}
                 <td>${esc(methodLabel(r.method))}<br>${r.source === 'manual' ? '<span class="badge b-amber">Manual</span>' : '<span class="badge b-blue">Razorpay</span>'}</td>
                 <td>${payBadge(r.status)}</td>
                 <td><small><code>${esc(r.receipt_no || r.payment_id || '—')}</code>${r.source !== 'manual' && r.order_id ? `<br><code>${esc(r.order_id)}</code>` : ''}${r.reference ? `<br>Ref: ${esc(r.reference)}` : ''}</small></td>
                 <td style="text-align:center">${r.status === 'paid' ? `<button class="btn btn-sm inv-print-btn" data-invoice="${esc(r.id)}" title="Print / share invoice"><i class="fas fa-print"></i> Print</button>` : '<small style="color:var(--muted)">—</small>'}</td>
                 <td><button class="btn btn-sm icon-btn" data-pay="${esc(r.id)}" title="Details"><i class="fas fa-ellipsis"></i></button></td>
-              </tr>`).join('') : '<tr><td colspan="10" class="empty">No transactions for these filters.</td></tr>';
+              </tr>`).join('') : `<tr><td colspan="${GST_ENABLED ? 10 : 9}" class="empty">No transactions for these filters.</td></tr>`;
             const start = d.total ? (d.page - 1) * d.limit + 1 : 0;
             $('#payPagerInfo').textContent = `Showing ${start}–${Math.min(d.page * d.limit, d.total)} of ${d.total}`;
             $('#payPrev').disabled = d.page <= 1; $('#payNext').disabled = d.page >= d.pages;
@@ -2621,7 +2679,7 @@
             message: `<dl class="kv" style="margin:0 -16px">
                 ${kv('Member', esc((r.name || '—') + (r.member_id ? ' · ' + r.member_id : '')))}${kv('Date', fmtDateTime(r.created_at))}
                 ${kv('Plan', esc(titleCase(r.plan)))}${kv('Amount', inr2(r.amount))}
-                ${kv('Taxable value', inr2(r.base))}${kv('GST 18%', `${inr2(r.gst)} (CGST ${inr2(r.cgst)} + SGST ${inr2(r.sgst)})`)}
+                ${GST_ENABLED ? `${kv('Taxable value', inr2(r.base))}${kv('GST 18%', `${inr2(r.gst)} (CGST ${inr2(r.cgst)} + SGST ${inr2(r.sgst)})`)}` : ''}
                 ${kv('Method', esc(methodLabel(r.method)))}${kv('Source', r.source === 'manual' ? 'Manual entry' : 'Razorpay')}
                 ${kv(r.source === 'manual' ? 'Receipt no.' : 'Payment ID', `<code>${esc(r.receipt_no || r.payment_id || '—')}</code>`)}
                 ${r.source !== 'manual' ? kv('Order ID', `<code>${esc(r.order_id || '—')}</code>`) : ''}
@@ -2646,6 +2704,7 @@
         body.innerHTML = '<div class="loading">Loading…</div>';
         try {
             const r = await api('/ledger/report' + (year ? '?year=' + year : ''));
+            GST_ENABLED = !!r.gst_enabled;
             $('#repYear').innerHTML = r.years.map(y => `<option ${y === r.year ? 'selected' : ''}>${y}</option>`).join('');
             const max = Math.max(1, ...r.months.map(m => m.amount));
             const mName = (i) => new Date(2000, i, 1).toLocaleDateString('en-IN', { month: 'short' });
@@ -2658,9 +2717,9 @@
                   <div class="bar" style="height:${(m.razorpay / max) * 100}%"></div><div class="bar manual" style="height:${(m.manual / max) * 100}%;border-radius:${m.razorpay ? '0' : '4px 4px 0 0'}"></div></div>`).join('')}</div>
               <div class="bar-labels">${r.months.map(m => `<span>${mName(m.month - 1)}</span>`).join('')}</div>
               <div class="table-wrap" style="margin-top:18px"><table>
-                <thead><tr><th>Month</th><th class="num">Payments</th><th class="num">Razorpay</th><th class="num">Manual</th><th class="num">Taxable value</th><th class="num">GST 18%</th><th class="num">Total</th></tr></thead>
-                <tbody>${r.months.map(m => `<tr><td>${mName(m.month - 1)} ${r.year}</td><td class="num">${m.count}</td><td class="num">${inr(m.razorpay)}</td><td class="num">${inr(m.manual)}</td><td class="num">${inr2(m.base)}</td><td class="num">${inr2(m.gst)}</td><td class="num"><b>${inr2(m.amount)}</b></td></tr>`).join('')}
-                <tr style="background:var(--brand-soft)"><td><b>Total</b></td><td class="num"><b>${r.months.reduce((a, m) => a + m.count, 0)}</b></td><td></td><td></td><td class="num"><b>${inr2(r.year_total.base)}</b></td><td class="num"><b>${inr2(r.year_total.gst)}</b></td><td class="num"><b>${inr2(r.year_total.amount)}</b></td></tr></tbody>
+                <thead><tr><th>Month</th><th class="num">Payments</th><th class="num">Razorpay</th><th class="num">Manual</th>${GST_ENABLED ? '<th class="num">Taxable value</th><th class="num">GST 18%</th>' : ''}<th class="num">Total</th></tr></thead>
+                <tbody>${r.months.map(m => `<tr><td>${mName(m.month - 1)} ${r.year}</td><td class="num">${m.count}</td><td class="num">${inr(m.razorpay)}</td><td class="num">${inr(m.manual)}</td>${GST_ENABLED ? `<td class="num">${inr2(m.base)}</td><td class="num">${inr2(m.gst)}</td>` : ''}<td class="num"><b>${inr2(m.amount)}</b></td></tr>`).join('')}
+                <tr style="background:var(--brand-soft)"><td><b>Total</b></td><td class="num"><b>${r.months.reduce((a, m) => a + m.count, 0)}</b></td><td></td><td></td>${GST_ENABLED ? `<td class="num"><b>${inr2(r.year_total.base)}</b></td><td class="num"><b>${inr2(r.year_total.gst)}</b></td>` : ''}<td class="num"><b>${inr2(r.year_total.amount)}</b></td></tr></tbody>
               </table></div>
               <div class="grid-2">
                 <div class="panel"><div class="panel-head"><h3>By plan (${r.year})</h3></div><table><tbody>${planRows.length ? planRows.map(([p, v]) => `<tr><td>${esc(titleCase(p))}</td><td class="num">${v.count}</td><td class="num"><b>${inr(v.amount)}</b></td></tr>`).join('') : '<tr><td class="empty">No payments</td></tr>'}</tbody></table></div>
@@ -2769,7 +2828,7 @@
             ${memberPickerHtml}
             <div class="form-2">
               <div class="field"><label>Plan *</label><select name="plan">${Object.keys(PLAN_PRICE).map(p => `<option value="${p}">${titleCase(p)} — ₹${PLAN_PRICE[p].toLocaleString('en-IN')}</option>`).join('')}</select></div>
-              <div class="field"><label>Amount received (₹, incl. GST) *</label><input name="amount" type="number" min="1" step="0.01" value="${PLAN_PRICE.silver}"></div>
+              <div class="field"><label>Amount received (${GST_ENABLED ? '₹, incl. GST' : '₹'}) *</label><input name="amount" type="number" min="1" step="0.01" value="${PLAN_PRICE.silver}"></div>
               <div class="field"><label>Payment method *</label><select name="method">${['cash', 'upi', 'card', 'bank_transfer', 'cheque', 'other'].map(m => `<option value="${m}">${methodLabel(m)}</option>`).join('')}</select></div>
               <div class="field"><label>Payment date *</label><input name="paid_on" type="date" value="${today}" max="${today}"></div>
               <div class="field"><label>Reference (UPI / cheque / txn no.)</label><input name="reference" maxlength="120"></div>
@@ -2786,7 +2845,11 @@
           <div class="modal-foot"><button type="button" class="btn" data-cancel>Cancel</button><button type="submit" class="btn btn-primary"><i class="fas fa-file-invoice"></i> Save payment &amp; generate invoice</button></div>`);
         const getMember = memberPicker(form, preset);
         const planSel = form.elements.plan, amt = form.elements.amount;
-        const gst = () => { const t = Number(amt.value) || 0, base = t / 1.18; $('#mpGst').textContent = `Taxable value ₹${base.toFixed(2)} + GST 18% ₹${(t - base).toFixed(2)} (CGST ₹${((t - base) / 2).toFixed(2)} + SGST ₹${((t - base) / 2).toFixed(2)})`; };
+        const gst = () => {
+            if (!GST_ENABLED) { $('#mpGst').textContent = ''; return; }
+            const t = Number(amt.value) || 0, base = t / 1.18;
+            $('#mpGst').textContent = `Taxable value ₹${base.toFixed(2)} + GST 18% ₹${(t - base).toFixed(2)} (CGST ₹${((t - base) / 2).toFixed(2)} + SGST ₹${((t - base) / 2).toFixed(2)})`;
+        };
         planSel.onchange = () => { amt.value = PLAN_PRICE[planSel.value]; gst(); };
         amt.oninput = gst; gst();
         form.elements.apply.onchange = (e) => { $('[data-apply-box]', form).hidden = !e.target.checked; };
@@ -2817,7 +2880,8 @@
     const COMPANY = {
         name: 'Vevaha Matrimony',
         address: 'TNUHDB Keezhakuppam, Vallam, Panruti Taluk, Cuddalore District, Tamil Nadu – 607103',
-        phone: '+91 9487161672', email: 'vevahamatrimonydb@gmail.com'
+        phone: '+91 9487161672', email: 'vevahamatrimonydb@gmail.com',
+        udyam: 'UDYAM-TN-04-0140682'
     };
     function amountInWords(n) {
         const a = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
@@ -2835,24 +2899,24 @@
     }
     const money = (v) => '₹' + Number(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     function invoiceHtml(inv) {
-        const m = inv.member || {}, total = inv.amount, base = total / 1.18, tax = total - base, half = tax / 2;
+        const m = inv.member || {}, total = inv.amount, base = GST_ENABLED ? total / 1.18 : total, tax = GST_ENABLED ? total - base : 0, half = tax / 2;
         const mobile = m.mobile_number || m.mobile || '';
         const period = inv.membership && inv.membership.expiry ? `Valid until ${fmtDate(inv.membership.expiry)}` : '';
         return `<div class="inv" id="invoiceDoc">
           <div class="inv-top">
-            <div class="inv-brand"><img src="/images/vevaha-logo.png" alt=""><div><b>${COMPANY.name}</b><span>${COMPANY.address}</span><span>${COMPANY.phone} · ${COMPANY.email}</span></div></div>
-            <div class="inv-title"><h2>TAX INVOICE</h2><div>Invoice no. <b>${esc(inv.receipt_no)}</b></div><div>Date <b>${fmtDate(inv.paid_on)}</b></div></div>
+            <div class="inv-brand"><img src="/images/vevaha-logo.png" alt=""><div><b>${COMPANY.name}</b><span>${COMPANY.address}</span><span>${COMPANY.phone} · ${COMPANY.email}</span><span>Udyam Reg. No.: ${COMPANY.udyam}</span></div></div>
+            <div class="inv-title"><h2>${GST_ENABLED ? 'TAX INVOICE' : 'INVOICE'}</h2><div>Invoice no. <b>${esc(inv.receipt_no)}</b></div><div>Date <b>${fmtDate(inv.paid_on)}</b></div></div>
           </div>
           <div class="inv-parties">
             <div><small>BILLED TO</small><b>${esc(m.full_name || '')}</b><span>Member ID: ${esc(m.member_id || '')}</span>${mobile ? `<span>Mobile: ${esc(mobile)}</span>` : ''}${m.city ? `<span>${esc(m.city)}</span>` : ''}</div>
             <div><small>PAYMENT</small><span>Method: <b class="inv-inline">${esc(methodLabel(inv.method))}</b></span>${inv.reference ? `<span>Reference: ${esc(inv.reference)}</span>` : ''}${inv.received_by ? `<span>Received by: ${esc(inv.received_by)}</span>` : ''}<span class="inv-paid">PAID</span></div>
           </div>
-          <table class="inv-table"><thead><tr><th>#</th><th>Description</th><th>SAC</th><th style="text-align:right">Amount</th></tr></thead>
-            <tbody><tr><td>1</td><td><b>${esc(titleCase(inv.plan))} membership plan</b>${period ? `<br><small>${period}</small>` : ''}</td><td>998599</td><td style="text-align:right">${money(base)}</td></tr></tbody></table>
+          <table class="inv-table"><thead><tr><th>#</th><th>Description</th>${GST_ENABLED ? '<th>SAC</th>' : ''}<th style="text-align:right">Amount</th></tr></thead>
+            <tbody><tr><td>1</td><td><b>${esc(titleCase(inv.plan))} membership plan</b>${period ? `<br><small>${period}</small>` : ''}</td>${GST_ENABLED ? '<td>998599</td>' : ''}<td style="text-align:right">${money(base)}</td></tr></tbody></table>
           <div class="inv-sum">
-            <div><span>Taxable value</span><b>${money(base)}</b></div>
+            ${GST_ENABLED ? `<div><span>Taxable value</span><b>${money(base)}</b></div>
             <div><span>CGST @ 9%</span><b>${money(half)}</b></div>
-            <div><span>SGST @ 9%</span><b>${money(half)}</b></div>
+            <div><span>SGST @ 9%</span><b>${money(half)}</b></div>` : ''}
             <div class="inv-total"><span>Total paid</span><b>${money(total)}</b></div>
           </div>
           <p class="inv-words">${amountInWords(Math.round(total * 100) / 100)}</p>
