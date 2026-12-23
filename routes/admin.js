@@ -33,7 +33,7 @@ const {
     detectSchemaColumns,
     getStoragePath
 } = require('../lib/site-registry');
-const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted, getUserPrivacyMetadata, syncUserPrivacyMetadata } = require('../lib/site-isolation');
+const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted, getUserPrivacyMetadata, syncUserPrivacyMetadata, isVishwakarmaCommunityCaste } = require('../lib/site-isolation');
 
 // ══════════════════════════════════════════════════════════════
 // DEFAULT TEMPLATES FOR PER-SITE PACKAGES & SERIES
@@ -1008,8 +1008,8 @@ router.put('/members/:source/:id', requireAdmin, async (req, res) => {
             const { data: existing } = await db.from('profiles').select('id, member_id, site_key').eq('id', id).maybeSingle();
             const sk = detectProfileSiteKey(existing);
             if (!canAccessSite(req.adminUser, sk)) return res.status(403).json({ error: 'Forbidden' });
-            if (sk === 'vishvakarma' && updates.caste && !String(updates.caste).toLowerCase().includes('vish')) {
-                return res.status(400).json({ error: 'Vishvakarma Matrimony profiles must remain in the Vishwakarma community.' });
+            if (sk === 'vishvakarma' && updates.caste && !isVishwakarmaCommunityCaste(updates.caste)) {
+                return res.status(400).json({ error: 'Vishwakarma Matrimony profiles must remain in the Vishwakarma / Viswagarma / Kammalar community.' });
             }
             if (sk === 'remarriage' && updates.marital_status) {
                 if (/never/i.test(updates.marital_status)) {

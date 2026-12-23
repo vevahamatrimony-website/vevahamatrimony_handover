@@ -33,7 +33,7 @@
     const SITE_INFO = {
         all: { name: 'All Websites (Unified)', short: 'ALL', cls: 'b-gray' },
         vevaha: { name: 'Vevaha Matrimony', short: 'VM', cls: 'b-pink' },
-        vishvakarma: { name: 'Vishvakarma Matrimony', short: 'VK', cls: 'b-amber' },
+        vishvakarma: { name: 'Vishwakarma Matrimony', short: 'VK', cls: 'b-amber' },
         remarriage: { name: 'Remarriage Matrimony', short: 'RM', cls: 'b-blue' }
     };
     let ACTIVE_SITE = localStorage.getItem('vm_admin_site') || 'all';
@@ -1102,7 +1102,7 @@
     const HAS_CHILDREN = [MARRIED_BEFORE, { field: 'number_of_children', notIn: ['', '0'] }];
     const SITE_SELECT_OPTS = [
         { value: 'vevaha', label: 'Vevaha Matrimony (VM)' },
-        { value: 'vishvakarma', label: 'Vishvakarma Matrimony (VK)' },
+        { value: 'vishvakarma', label: 'Vishwakarma Matrimony (VK)' },
         { value: 'remarriage', label: 'Remarriage Matrimony (RM)' }
     ];
     const LIVE_FORM = [
