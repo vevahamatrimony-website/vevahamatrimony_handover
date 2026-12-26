@@ -15,6 +15,7 @@ const {
 const { uploadPhoto, uploadQr, uploadDocument, handleMulterError } = require('../middleware/multer');
 const { scanImageForPhoneNumber } = require('../lib/image-phone-detector');
 const { sendCredentialsSMS } = require('../lib/msg91');
+const { getTelegramStatus, escapeHtml, sendTelegramMessage } = require('../lib/telegram');
 const {
     SITES,
     SITE_KEYS,
@@ -2206,11 +2207,7 @@ router.get('/manual-payments/settings', requireAdmin, (req, res) => {
     res.json({
         ...s,
         site_key: ctx.effectiveSite,
-        status: {
-            gateway_server_switch: process.env.PAYMENTS_ENABLED !== 'false',
-            telegram_switch: process.env.TELEGRAM_ENABLED !== 'false',
-            telegram_token_set: !!process.env.TELEGRAM_BOT_TOKEN
-        }
+        status: getTelegramStatus()
     });
 });
 
@@ -2239,11 +2236,7 @@ router.put('/manual-payments/settings', requireSiteOwner, (req, res) => {
     res.json({
         ...primaryNext,
         site_key: ctx.effectiveSite,
-        status: {
-            gateway_server_switch: process.env.PAYMENTS_ENABLED !== 'false',
-            telegram_switch: process.env.TELEGRAM_ENABLED !== 'false',
-            telegram_token_set: !!process.env.TELEGRAM_BOT_TOKEN
-        }
+        status: getTelegramStatus()
     });
 });
 
@@ -2270,14 +2263,24 @@ router.post('/manual-payments/qr', requireSiteOwner, handleMulterError(uploadQr)
             if (!primaryCur || sk === ctx.effectiveSite) primaryCur = cur;
         }
         recordAudit({ admin: req.adminUser, site: ctx.siteKey === 'all' ? 'all' : ctx.effectiveSite, action: 'manual_pay_qr_updated' });
-        res.json(primaryCur);
+        res.json({ ...primaryCur, site_key: ctx.effectiveSite, status: getTelegramStatus() });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-router.post('/manual-payments/test-telegram', requireAdmin, (req, res) => {
-    res.json({ success: true, message: 'Telegram configured test simulated successfully' });
+router.post('/manual-payments/test-telegram', requireAdmin, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const chatId = req.body.chat_id;
+        const siteLabel = ctx.siteKey === 'all' ? 'Vevaha Matrimony (Unified Admin)' : (getSiteMeta(ctx.effectiveSite)?.name || ctx.effectiveSite);
+        const text = `✅ <b>${escapeHtml(siteLabel)} Admin — Telegram Test</b>\nManual payment notifications are connected and working.\nChat ID: <code>${escapeHtml(chatId)}</code>`;
+        await sendTelegramMessage(chatId, text);
+        res.json({ success: true, message: 'Test message sent to Telegram' });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
 });
 
 router.get('/manual-payments', requireAdmin, (req, res) => {
