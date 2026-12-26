@@ -2218,6 +2218,8 @@ router.put('/manual-payments/settings', requireSiteOwner, (req, res) => {
     const ctx = resolveSiteContext(req, res);
     if (!ctx) return;
     const targets = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.effectiveSite];
+    const sourceSettings = loadSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', defaultManualPaySettings(ctx.effectiveSite));
+    const sharedQr = (sourceSettings?.qr_url && sourceSettings.qr_url !== '/images/vevaha-logo.png') ? sourceSettings.qr_url : '';
     let primaryNext = null;
     for (const sk of targets) {
         const cur = loadSiteJson(sk, 'manual_pay_settings.json', defaultManualPaySettings(sk));
@@ -2227,6 +2229,9 @@ router.put('/manual-payments/settings', requireSiteOwner, (req, res) => {
             updated_at: new Date().toISOString(),
             updated_by: req.adminUser.name || req.adminUser.email
         };
+        if (ctx.siteKey === 'all' && sharedQr && (!next.qr_url || next.qr_url === '/images/vevaha-logo.png')) {
+            next.qr_url = sharedQr;
+        }
         saveSiteJson(sk, 'manual_pay_settings.json', next);
         if (!primaryNext || sk === ctx.effectiveSite) primaryNext = next;
     }
