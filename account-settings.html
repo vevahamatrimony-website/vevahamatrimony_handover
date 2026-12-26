@@ -319,6 +319,22 @@ Address
                                     </div>
                                 </div>
                                 
+                                <!-- Cross-Website Profile Visibility -->
+                                <div id="acCrossSiteSection" class="mb-10 hidden p-5 bg-pink-50 border border-pink-200 rounded-2xl">
+                                    <h3 class="text-lg font-bold text-pink-800 mb-2 flex items-center"><i class="fas fa-share-nodes mr-2 text-pink-600"></i>Cross-Website Profile Visibility</h3>
+                                    <p class="text-xs text-gray-600 mb-3">Choose which sister portals can also display your profile:</p>
+                                    <div class="space-y-2.5">
+                                        <label id="acCrossVishBox" class="hidden flex items-start gap-2.5 cursor-pointer text-sm text-gray-800 font-medium">
+                                            <input type="checkbox" id="acShowOnVishwakarma" class="mt-1 h-4 w-4 text-pink-600 rounded">
+                                            <span>Show my profile on <strong>Vishwakarma Matrimony</strong> (vishwakarmavevaha.com)</span>
+                                        </label>
+                                        <label id="acCrossMaruBox" class="hidden flex items-start gap-2.5 cursor-pointer text-sm text-gray-800 font-medium">
+                                            <input type="checkbox" id="acShowOnMarumanam" class="mt-1 h-4 w-4 text-pink-600 rounded">
+                                            <span>Show my profile on <strong>Vevaha Marumanam</strong> (vevahamarumanam.com)</span>
+                                        </label>
+                                    </div>
+                                </div>
+
                                 <!-- Action Buttons --><div class="flex justify-center space-x-4 mt-10"><button type="button" onclick="resetForm()"
                                 class="bg-gray-300 text-gray-700 px-8 py-3 rounded-xl font-bold text-lg hover:bg-gray-400"><i class="fas fa-undo mr-2"></i>Cancel
                             </button><button type="submit" id="saveButton"
@@ -640,6 +656,13 @@ Address
                     // Fixed fields
                     if (form.elements['email']) form.elements['email'].value = p.email_address || '';
                     if (form.elements['memberId']) form.elements['memberId'].value = p.member_id || '';
+                    if (Array.isArray(p.shared_sites)) {
+                        const vCb = document.getElementById('acShowOnVishwakarma');
+                        const mCb = document.getElementById('acShowOnMarumanam');
+                        if (vCb) vCb.checked = p.shared_sites.includes('vishvakarma');
+                        if (mCb) mCb.checked = p.shared_sites.includes('remarriage');
+                    }
+                    if (typeof window.syncAccountCrossSite === 'function') window.syncAccountCrossSite();
                     if (p.profile_picture_url) {
                         document.getElementById('profilePhotoPreview').src = p.profile_picture_url;
                     } else {
@@ -710,6 +733,10 @@ Address
                 if (updates.subcaste === 'Other' && subOtherEl && subOtherEl.value.trim()) {
                     updates.subcaste = subOtherEl.value.trim();
                 }
+                const vCb = document.getElementById('acShowOnVishwakarma');
+                const mCb = document.getElementById('acShowOnMarumanam');
+                if (vCb) updates.show_on_vishvakarma = vCb.checked;
+                if (mCb) updates.show_on_remarriage = mCb.checked;
 
                 VM.setLoading(btn, true, 'Save Changes');
                 console.log("DEBUG: Sending updates...", updates);
@@ -760,6 +787,21 @@ Address
                 form.elements['caste'].addEventListener('change', syncAcSub);
                 form.elements['caste'].addEventListener('input', syncAcSub);
             }
+            window.syncAccountCrossSite = function () {
+                const sec = document.getElementById('acCrossSiteSection');
+                const vBox = document.getElementById('acCrossVishBox');
+                const mBox = document.getElementById('acCrossMaruBox');
+                const cVal = form.elements['caste'] ? form.elements['caste'].value : '';
+                const msVal = form.elements['maritalStatus'] ? String(form.elements['maritalStatus'].value || '').toLowerCase() : '';
+                const isVish = typeof window.isVishwakarmaCaste === 'function' ? window.isVishwakarmaCaste(cVal) : /vishwakarma|viswakarma/i.test(cVal);
+                const isRem = !!msVal && !msVal.includes('never') && /divorc|widow|awaiting|ongoing/.test(msVal);
+                if (vBox) vBox.classList.toggle('hidden', !isVish);
+                if (mBox) mBox.classList.toggle('hidden', !isRem);
+                if (sec) sec.classList.toggle('hidden', !isVish && !isRem);
+            };
+            if (form.elements['caste']) form.elements['caste'].addEventListener('change', window.syncAccountCrossSite);
+            if (form.elements['caste']) form.elements['caste'].addEventListener('input', window.syncAccountCrossSite);
+            if (form.elements['maritalStatus']) form.elements['maritalStatus'].addEventListener('change', window.syncAccountCrossSite);
 
             init();
         })();

@@ -33,7 +33,133 @@ const {
     detectSchemaColumns,
     getStoragePath
 } = require('../lib/site-registry');
-const { sanitizeProfilePayloadForSchema, isOngoingDivorceRestricted, getUserPrivacyMetadata, syncUserPrivacyMetadata, isVishwakarmaCommunityCaste } = require('../lib/site-isolation');
+const {
+    sanitizeProfilePayloadForSchema,
+    isOngoingDivorceRestricted,
+    getUserPrivacyMetadata,
+    syncUserPrivacyMetadata,
+    isVishwakarmaCommunityCaste,
+    normalizeSharedSites,
+    getSharedSitesFromMeta,
+    invalidateCrossSiteCache
+} = require('../lib/site-isolation');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function safeStoragePath(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    if (/^https?:\/\//i.test(raw)) {
+        const m = raw.match(/\/object\/(?:public|sign)\/[^/]+\/([^?]+)/i);
+        return m ? decodeURIComponent(m[1]) : null;
+    }
+    return raw.replace(/^\/+/, '');
+}
+
+async function deleteMemberCompletely(db, source, rawId, adminUser) {
+    if (adminUser && adminUser.role === 'staff') {
+        const err = new Error('Staff cannot delete members');
+        err.status = 403;
+        throw err;
+    }
+    const id = String(rawId || '').trim();
+    if (!id) {
+        const err = new Error('Member ID is required');
+        err.status = 400;
+        throw err;
+    }
+
+    if (source === 'offline') {
+        const filterExpr = UUID_RE.test(id) ? `id.eq.${id},member_id.eq.${id}` : `member_id.eq.${id}`;
+        const { data: offRow, error: findErr } = await db.from('offline_members').select('*').or(filterExpr).maybeSingle();
+        if (findErr) throw findErr;
+        if (!offRow) {
+            const err = new Error('Offline member not found');
+            err.status = 404;
+            throw err;
+        }
+        const sk = detectProfileSiteKey(offRow);
+        if (adminUser && !canAccessSite(adminUser, sk)) {
+            const err = new Error('Forbidden');
+            err.status = 403;
+            throw err;
+        }
+        try { await db.from('offline_interests').delete().or(`offline_member_id.eq.${offRow.id},member_id.eq.${offRow.member_id}`); } catch (_) {}
+        const { error: delOffErr } = await db.from('offline_members').delete().eq('id', offRow.id);
+        if (delOffErr) throw new Error('Failed to delete offline member from Supabase: ' + delOffErr.message);
+        return { site: sk, member_id: offRow.member_id || id, id: offRow.id };
+    }
+
+    // Live member: look up profile (by UUID id or member_id)
+    const filterExpr = UUID_RE.test(id) ? `id.eq.${id},member_id.eq.${id}` : `member_id.eq.${id}`;
+    const { data: prof, error: findErr } = await db.from('profiles').select('*').or(filterExpr).maybeSingle();
+    if (findErr) throw findErr;
+
+    const uid = prof ? prof.id : (UUID_RE.test(id) ? id : null);
+    if (!uid) {
+        const err = new Error('Member not found');
+        err.status = 404;
+        throw err;
+    }
+
+    const sk = prof ? detectProfileSiteKey(prof) : 'vevaha';
+    if (adminUser && prof && !canAccessSite(adminUser, sk)) {
+        const err = new Error('Forbidden');
+        err.status = 403;
+        throw err;
+    }
+
+    // Best-effort cleanup of related rows so FK constraints never block deletion
+    const cleanupTables = [
+        () => db.from('match_requests').delete().or(`sender_id.eq.${uid},receiver_id.eq.${uid}`),
+        () => db.from('messages').delete().or(`sender_id.eq.${uid},receiver_id.eq.${uid}`),
+        () => db.from('profile_views').delete().or(`viewer_id.eq.${uid},viewed_id.eq.${uid}`),
+        () => db.from('plan_usage').delete().eq('user_id', uid),
+        () => db.from('payments').delete().eq('user_id', uid),
+        () => db.from('offline_interests').delete().eq('user_id', uid)
+    ];
+    for (const run of cleanupTables) {
+        try { await run(); } catch (_) {}
+    }
+
+    // Best-effort cleanup of uploaded files in Supabase Storage
+    if (prof) {
+        const bucketMap = {
+            'profile-pictures': [safeStoragePath(prof.profile_picture_url), safeStoragePath(prof.profile_photo_path)],
+            'horoscopes': [safeStoragePath(prof.horoscope_file_path), safeStoragePath(prof.horoscope_path)],
+            'documents': [
+                safeStoragePath(prof.aadhaar_path), safeStoragePath(prof.voter_id_path),
+                safeStoragePath(prof.driving_license_path), safeStoragePath(prof.pan_card_path),
+                safeStoragePath(prof.divorce_decree_path), safeStoragePath(prof.court_order_path),
+                safeStoragePath(prof.death_certificate_path)
+            ]
+        };
+        for (const [bucket, paths] of Object.entries(bucketMap)) {
+            const list = paths.filter(Boolean);
+            if (list.length) {
+                try { await db.storage.from(bucket).remove(list); } catch (_) {}
+            }
+        }
+    }
+
+    // Delete from profiles table and check error explicitly
+    if (prof) {
+        const { error: delProfErr } = await db.from('profiles').delete().eq('id', uid);
+        if (delProfErr) throw new Error('Failed to delete profile from Supabase: ' + delProfErr.message);
+    }
+
+    // Delete user from Supabase Auth (auth.users) so email/mobile can be re-registered cleanly
+    try {
+        const { error: authDelErr } = await db.auth.admin.deleteUser(uid);
+        if (authDelErr && !/user not found|not_found/i.test(authDelErr.message || '')) {
+            throw new Error('Profile deleted, but Supabase Auth deletion failed: ' + authDelErr.message);
+        }
+    } catch (e) {
+        if (!/user not found|not_found/i.test(e.message || '')) throw e;
+    }
+
+    invalidateCrossSiteCache();
+    return { site: sk, member_id: prof?.member_id || id, id: uid };
+}
 
 // ══════════════════════════════════════════════════════════════
 // DEFAULT TEMPLATES FOR PER-SITE PACKAGES & SERIES
@@ -777,6 +903,12 @@ router.get('/members/:source/:id', requireAdmin, async (req, res) => {
             try {
                 const { data: authU } = await db.auth.admin.getUserById(data.id);
                 if (authU?.user) {
+                    const meta = authU.user.user_metadata || {};
+                    const shared = getSharedSitesFromMeta(meta, profile);
+                    profile.shared_sites = shared;
+                    profile.show_on_vevaha = shared.includes('vevaha');
+                    profile.show_on_vishvakarma = shared.includes('vishvakarma');
+                    profile.show_on_remarriage = shared.includes('remarriage');
                     account = {
                         email: authU.user.email || data.email_address || '—',
                         email_confirmed: !!authU.user.email_confirmed_at,
@@ -843,7 +975,7 @@ router.post('/members/:source', requireAdmin, async (req, res) => {
         if (targetSite === 'remarriage') {
             const ms = String(req.body.marital_status || '').trim().toLowerCase();
             if (!ms || ms.includes('never')) {
-                return res.status(400).json({ error: 'Remarriage Matrimony does not allow Never Married / first-time marriage profiles.' });
+                return res.status(400).json({ error: 'Vevaha Marumanam does not allow Never Married / first-time marriage profiles.' });
             }
         }
 
@@ -938,6 +1070,18 @@ router.post('/members/:source', requireAdmin, async (req, res) => {
                 return res.status(500).json({ error: 'Failed to create live profile: ' + insErr.message });
             }
 
+            const sharedSites = normalizeSharedSites(req.body, targetSite, {
+                caste: profilePayload.caste,
+                marital_status: profilePayload.marital_status
+            });
+            await syncUserPrivacyMetadata(db, newAuth.user.id, {
+                user_hide_photo: !!profilePayload.hide_photo,
+                user_hide_horoscope: !!profilePayload.hide_horoscope,
+                photo_verified: profilePayload.is_verified === true,
+                horoscope_verified: profilePayload.is_verified === true,
+                shared_sites: sharedSites
+            });
+
             recordAudit({ admin: req.adminUser, site: targetSite, action: 'member_created', member_id: memberId, detail: `${profilePayload.full_name} (${meta.name})` });
 
             sendCredentialsSMS({ mobile: phone, memberId, password: passwordToSet, candidateName: profilePayload.full_name }).catch(() => {});
@@ -1014,7 +1158,7 @@ router.put('/members/:source/:id', requireAdmin, async (req, res) => {
         if (source === 'offline') {
             await db.from('offline_members').update(updates).eq('id', id);
         } else {
-            const { data: existing } = await db.from('profiles').select('id, member_id, site_key').eq('id', id).maybeSingle();
+            const { data: existing } = await db.from('profiles').select('id, member_id, site_key, caste, marital_status').eq('id', id).maybeSingle();
             const sk = detectProfileSiteKey(existing);
             if (!canAccessSite(req.adminUser, sk)) return res.status(403).json({ error: 'Forbidden' });
             if (sk === 'vishvakarma' && updates.caste && !isVishwakarmaCommunityCaste(updates.caste)) {
@@ -1022,12 +1166,30 @@ router.put('/members/:source/:id', requireAdmin, async (req, res) => {
             }
             if (sk === 'remarriage' && updates.marital_status) {
                 if (/never/i.test(updates.marital_status)) {
-                    return res.status(400).json({ error: 'Remarriage Matrimony does not allow Never Married status.' });
+                    return res.status(400).json({ error: 'Vevaha Marumanam does not allow Never Married status.' });
                 }
                 updates.divorce_ongoing_restricted = /ongoing|awaiting/i.test(updates.marital_status);
             }
+            const hasSharingPatch = updates.shared_sites !== undefined || updates.show_on_vevaha !== undefined || updates.show_on_vishvakarma !== undefined || updates.show_on_remarriage !== undefined;
+            if (hasSharingPatch) {
+                const curMeta = await getUserPrivacyMetadata(db, id);
+                const mergedInput = {
+                    shared_sites: updates.shared_sites,
+                    show_on_vevaha: updates.show_on_vevaha !== undefined ? updates.show_on_vevaha : (getSharedSitesFromMeta(curMeta, existing).includes('vevaha')),
+                    show_on_vishvakarma: updates.show_on_vishvakarma !== undefined ? updates.show_on_vishvakarma : (getSharedSitesFromMeta(curMeta, existing).includes('vishvakarma')),
+                    show_on_remarriage: updates.show_on_remarriage !== undefined ? updates.show_on_remarriage : (getSharedSitesFromMeta(curMeta, existing).includes('remarriage'))
+                };
+                const nextShared = normalizeSharedSites(mergedInput, sk, {
+                    caste: updates.caste !== undefined ? updates.caste : existing?.caste,
+                    marital_status: updates.marital_status !== undefined ? updates.marital_status : existing?.marital_status
+                });
+                await syncUserPrivacyMetadata(db, id, { shared_sites: nextShared });
+            }
             updates = sanitizeProfilePayloadForSchema(updates, schema);
-            await db.from('profiles').update(updates).eq('id', id);
+            if (Object.keys(updates).length) {
+                const { error: updErr } = await db.from('profiles').update(updates).eq('id', id);
+                if (updErr) return res.status(500).json({ error: 'Failed to update profile: ' + updErr.message });
+            }
             recordAudit({ admin: req.adminUser, site: sk, action: 'member_updated', member_id: existing?.member_id || id, detail: Object.keys(updates).join(', ') });
         }
 
@@ -1048,8 +1210,9 @@ router.post('/members/:source/:id/action', requireAdmin, async (req, res) => {
 
         if (source === 'offline') {
             if (action === 'delete') {
-                if (req.adminUser.role === 'staff') return res.status(403).json({ error: 'Staff cannot delete members' });
-                await db.from('offline_members').delete().eq('id', id);
+                const delRes = await deleteMemberCompletely(db, 'offline', id, req.adminUser);
+                recordAudit({ admin: req.adminUser, site: delRes.site, action: 'offline_delete', member_id: delRes.member_id });
+                return res.json({ success: true, action, deleted: true, message: 'Offline member deleted from Supabase' });
             } else if (action === 'hide' || action === 'block') {
                 await db.from('offline_members').update({ status: 'hidden' }).eq('id', id);
             } else if (action === 'unhide' || action === 'unblock' || action === 'activate') {
@@ -1057,6 +1220,11 @@ router.post('/members/:source/:id/action', requireAdmin, async (req, res) => {
             }
             recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: `offline_${action}`, member_id: id });
         } else {
+            if (action === 'delete') {
+                const delRes = await deleteMemberCompletely(db, 'live', id, req.adminUser);
+                recordAudit({ admin: req.adminUser, site: delRes.site, action: 'member_delete', member_id: delRes.member_id, detail: reason || '' });
+                return res.json({ success: true, action, deleted: true, message: 'Member permanently deleted from Supabase' });
+            }
             const { data: prof } = await db.from('profiles').select('id, member_id, site_key').eq('id', id).maybeSingle();
             const sk = detectProfileSiteKey(prof);
             if (!canAccessSite(req.adminUser, sk)) return res.status(403).json({ error: 'Forbidden' });
@@ -1100,16 +1268,38 @@ router.post('/members/:source/:id/action', requireAdmin, async (req, res) => {
                     profile_status: 'verified'
                 }, schema);
                 await db.from('profiles').update(upd).eq('id', id);
-            } else if (action === 'delete') {
-                if (req.adminUser.role === 'staff') return res.status(403).json({ error: 'Staff cannot delete members' });
-                await db.from('profiles').delete().eq('id', id);
             }
             recordAudit({ admin: req.adminUser, site: sk, action: `member_${action}`, member_id: prof?.member_id || id, detail: reason || '' });
         }
 
         res.json({ success: true, action, message: 'Action executed successfully' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
+// Direct REST DELETE endpoints (used by legacy admin.html and REST clients)
+router.delete('/members/:source/:id', requireAdmin, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const delRes = await deleteMemberCompletely(ctx.db, req.params.source, req.params.id, req.adminUser);
+        recordAudit({ admin: req.adminUser, site: delRes.site, action: 'member_delete', member_id: delRes.member_id });
+        res.json({ success: true, deleted: true, message: 'Member permanently deleted from Supabase' });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
+router.delete('/members/:id', requireAdmin, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const delRes = await deleteMemberCompletely(ctx.db, 'live', req.params.id, req.adminUser);
+        recordAudit({ admin: req.adminUser, site: delRes.site, action: 'member_delete', member_id: delRes.member_id });
+        res.json({ success: true, deleted: true, message: 'Member permanently deleted from Supabase' });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
     }
 });
 

@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
-const { detectSchemaColumns, applySiteFilter, applyMediaPrivacyForViewer } = require('../lib/site-isolation');
+const { detectSchemaColumns, applySiteFilter, getCrossSiteSharingContext, applyMediaPrivacyForViewer } = require('../lib/site-isolation');
 const siteConfig = require('../config/site');
 
 // Timeout constants
@@ -118,6 +118,7 @@ router.get('/recommended', requireAuth, async (req, res) => {
 
         // 3. Build Query
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
@@ -133,7 +134,7 @@ router.get('/recommended', requireAuth, async (req, res) => {
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
             .neq('id', req.userId)
-            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
+            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx);
 
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
 
@@ -281,6 +282,7 @@ router.get('/preferred', requireAuth, async (req, res) => {
 
         // 3. Query all public, active, opposite-gender profiles
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
@@ -296,7 +298,7 @@ router.get('/preferred', requireAuth, async (req, res) => {
             .eq('is_blocked', false)
             .eq('profile_visibility', 'public')
             .neq('id', req.userId)
-            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
+            .not('is_managed', 'is', true), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx);
 
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
 
@@ -448,6 +450,7 @@ router.get('/', requireAuth, async (req, res) => {
         const offset = (parseInt(page) - 1) * parseInt(limit);
 
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
@@ -465,7 +468,7 @@ router.get('/', requireAuth, async (req, res) => {
             .neq('id', req.userId)        // exclude self
             .not('is_managed', 'is', true)
             .range(offset, offset + parseInt(limit) - 1)
-            .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
+            .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx);
 
         // Apply filters
         if (targetGender) query = query.ilike('gender', `${targetGender}%`);
@@ -571,6 +574,7 @@ router.get('/search', requireAuth, async (req, res) => {
         }
 
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         const searchQ = applySiteFilter(
             supabaseAdmin
                 .from('profiles')
@@ -583,7 +587,8 @@ router.get('/search', requireAuth, async (req, res) => {
                 .range(offset, offset + parseInt(limit) - 1),
             schema.hasSiteKey,
             siteConfig.siteKey,
-            'profiles'
+            'profiles',
+            sharingCtx
         );
         const { data, error, count } = await withTimeout(
             searchQ,

@@ -2,7 +2,7 @@ const router = require('express').Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth } = require('../middleware/auth');
 const limits = require('../middleware/limits');
-const { detectSchemaColumns, applySiteFilter, profileBelongsToSite, getUserPrivacyMetadata, syncUserPrivacyMetadata, applyMediaPrivacyForViewer } = require('../lib/site-isolation');
+const { detectSchemaColumns, applySiteFilter, getCrossSiteSharingContext, profileBelongsToSite, getUserPrivacyMetadata, syncUserPrivacyMetadata, normalizeSharedSites, getSharedSitesFromMeta, applyMediaPrivacyForViewer } = require('../lib/site-isolation');
 const siteConfig = require('../config/site');
 
 // Timeout constants
@@ -39,6 +39,7 @@ router.get('/browse-uploaded', requireAuth, async (req, res) => {
         // 2. Query for uploaded profiles of opposite gender
         // is_managed=true indicates admin-curated profiles
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         let query = applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`
@@ -49,7 +50,7 @@ router.get('/browse-uploaded', requireAuth, async (req, res) => {
             `)
             .eq('is_blocked', false)
             .eq('is_managed', true)
-            .neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
+            .neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx);
 
         if (targetGender) {
             // Flexible matching but avoid matching "Female" when searching for "Male"
@@ -130,6 +131,7 @@ router.get('/public', async (req, res) => {
 
         // 1. Fetch from profiles table
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         const { data: dbProfiles, error } = await withTimeout(
             applySiteFilter(supabaseAdmin
                 .from('profiles')
@@ -142,7 +144,7 @@ router.get('/public', async (req, res) => {
                 .eq('is_blocked', false)
                 .not('full_name', 'is', null)
                 .limit(limit)
-                .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles'),
+                .order('created_at', { ascending: false }), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx),
             TIMEOUT_MS.QUERY,
             'getPublicProfiles'
         );
@@ -328,6 +330,8 @@ router.get('/me', requireAuth, async (req, res) => {
         const filled = completionFields.filter(f => data[f]).length;
         data.profile_completion = Math.round((filled / completionFields.length) * 100);
         data.missing_fields = completionFields.filter(f => !data[f]).map(f => f.replace(/_/g, ' '));
+        const myMeta = await getUserPrivacyMetadata(supabaseAdmin, req.userId);
+        data.shared_sites = getSharedSitesFromMeta(myMeta, data);
 
         res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.set('Pragma', 'no-cache');
@@ -372,12 +376,28 @@ router.put('/me', requireAuth, async (req, res) => {
         if (updates.hide_photo === '') updates.hide_photo = null;
         if (updates.hide_horoscope === '') updates.hide_horoscope = null;
 
+        const hasSharingUpdate =
+            updates.shared_sites !== undefined ||
+            updates.show_on_vevaha !== undefined || updates.showOnVevaha !== undefined ||
+            updates.show_on_vishvakarma !== undefined || updates.showOnVishwakarma !== undefined ||
+            updates.show_on_remarriage !== undefined || updates.showOnMarumanam !== undefined;
+
+        const rawSharingInput = hasSharingUpdate ? {
+            shared_sites: updates.shared_sites,
+            show_on_vevaha: updates.show_on_vevaha ?? updates.showOnVevaha,
+            show_on_vishvakarma: updates.show_on_vishvakarma ?? updates.showOnVishwakarma,
+            show_on_remarriage: updates.show_on_remarriage ?? updates.showOnMarumanam
+        } : null;
+
+        ['shared_sites', 'show_on_vevaha', 'showOnVevaha', 'show_on_vishvakarma', 'showOnVishwakarma', 'show_on_remarriage', 'showOnMarumanam'].forEach(k => delete updates[k]);
+
         // Track user's explicit media-hide choice separately from admin verification lock
         if ((updates.hide_photo !== undefined && updates.hide_photo !== null) ||
-            (updates.hide_horoscope !== undefined && updates.hide_horoscope !== null)) {
+            (updates.hide_horoscope !== undefined && updates.hide_horoscope !== null) ||
+            hasSharingUpdate) {
             const [meta, { data: curProf }] = await Promise.all([
                 getUserPrivacyMetadata(supabaseAdmin, req.userId),
-                supabaseAdmin.from('profiles').select('profile_status, is_verified').eq('id', req.userId).maybeSingle()
+                supabaseAdmin.from('profiles').select('profile_status, is_verified, site_key, caste, marital_status').eq('id', req.userId).maybeSingle()
             ]);
             const patchMeta = {};
             if (typeof updates.hide_photo === 'boolean') {
@@ -393,6 +413,12 @@ router.put('/me', requireAuth, async (req, res) => {
                 if (updates.hide_horoscope === false && !horoApproved) {
                     updates.hide_horoscope = true;
                 }
+            }
+            if (hasSharingUpdate && curProf) {
+                patchMeta.shared_sites = normalizeSharedSites(rawSharingInput, curProf.site_key || siteConfig.siteKey, {
+                    caste: updates.caste !== undefined ? updates.caste : curProf.caste,
+                    marital_status: updates.marital_status !== undefined ? updates.marital_status : curProf.marital_status
+                });
             }
             if (Object.keys(patchMeta).length > 0) {
                 await syncUserPrivacyMetadata(supabaseAdmin, req.userId, patchMeta);
@@ -428,7 +454,8 @@ router.get('/matches', requireAuth, async (req, res) => {
         }
 
         const schema = await detectSchemaColumns(supabaseAdmin);
-        let query = applySiteFilter(supabaseAdmin.from('profiles').select('*').eq('is_blocked', false).neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles');
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
+        let query = applySiteFilter(supabaseAdmin.from('profiles').select('*').eq('is_blocked', false).neq('id', req.userId), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx);
         if (targetGender) query = query.ilike('gender', targetGender);
 
         const { data, error } = await withTimeout(query.limit(50), TIMEOUT_MS.QUERY, 'getMatches');
@@ -461,10 +488,11 @@ router.get(['/get-contact/:member_id', '/:member_id/contact'], requireAuth, asyn
 
         // 1. Fetch profile from profiles table first
         const schema = await detectSchemaColumns(supabaseAdmin);
+        const sharingCtx = await getCrossSiteSharingContext(supabaseAdmin, siteConfig.siteKey);
         let { data: profile } = await applySiteFilter(supabaseAdmin
             .from('profiles')
             .select(`id, member_id, full_name, mobile_number, email_address, is_managed${schema.hasSiteKey ? ', site_key' : ''}`)
-            .eq('member_id', member_id), schema.hasSiteKey, siteConfig.siteKey, 'profiles')
+            .eq('member_id', member_id), schema.hasSiteKey, siteConfig.siteKey, 'profiles', sharingCtx)
             .maybeSingle();
 
         let isOffline = false;
@@ -747,7 +775,8 @@ router.get('/:member_id', requireAuth, async (req, res) => {
             targetId = finalProfile.id;
         }
 
-        if (!profileBelongsToSite(finalProfile, siteConfig.siteKey)) {
+        const targetMeta = (!isOffline && targetId) ? await getUserPrivacyMetadata(supabaseAdmin, targetId) : null;
+        if (!profileBelongsToSite(finalProfile, siteConfig.siteKey, targetMeta)) {
             return res.status(404).json({ error: 'Profile not found' });
         }
 

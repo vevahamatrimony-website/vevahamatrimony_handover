@@ -34,7 +34,7 @@
         all: { name: 'All Websites (Unified)', short: 'ALL', cls: 'b-gray' },
         vevaha: { name: 'Vevaha Matrimony', short: 'VM', cls: 'b-pink' },
         vishvakarma: { name: 'Vishwakarma Matrimony', short: 'VK', cls: 'b-amber' },
-        remarriage: { name: 'Remarriage Matrimony', short: 'RM', cls: 'b-blue' }
+        remarriage: { name: 'Vevaha Marumanam', short: 'RM', cls: 'b-blue' }
     };
     let ACTIVE_SITE = localStorage.getItem('vm_admin_site') || 'all';
     window.__ACTIVE_ADMIN_SITE = ACTIVE_SITE;
@@ -1103,7 +1103,7 @@
     const SITE_SELECT_OPTS = [
         { value: 'vevaha', label: 'Vevaha Matrimony (VM)' },
         { value: 'vishvakarma', label: 'Vishwakarma Matrimony (VK)' },
-        { value: 'remarriage', label: 'Remarriage Matrimony (RM)' }
+        { value: 'remarriage', label: 'Vevaha Marumanam (RM)' }
     ];
     const LIVE_FORM = [
         ['Website & Account', [
@@ -1203,7 +1203,10 @@
             ['membership_status', 'Membership status', 'select', opts(['active', 'Active'], ['expired', 'Expired'])]]],
         ['Visibility', [
             ['profile_visibility', 'Profile visibility', 'select', opts(['public', 'Visible in search'], ['hidden', 'Hidden'])],
-            ['is_managed', 'Managed by admin', 'select', YESNO], ['is_manually_online', 'Show as online', 'select', YESNO]]]
+            ['is_managed', 'Managed by admin', 'select', YESNO], ['is_manually_online', 'Show as online', 'select', YESNO],
+            ['show_on_vevaha', 'Also show on Vevaha Matrimony', 'select', YESNO],
+            ['show_on_vishvakarma', 'Also show on Vishwakarma Matrimony', 'select', YESNO],
+            ['show_on_remarriage', 'Also show on Vevaha Marumanam', 'select', YESNO]]]
     ];
     const OFFLINE_FORM = [
         ['Basic details', [['full_name', 'Full name *', 'text', null, true], ['gender', 'Gender', 'select', opts('', 'Male', 'Female')],
@@ -1495,6 +1498,39 @@
             if (siteEl) siteEl.addEventListener('change', () => syncSubcaste(isEdit ? undefined : ''));
             if (casteEl) casteEl.addEventListener('change', () => syncSubcaste(''));
         }
+        if (source === 'live') {
+            const siteEl = form.elements.site_key, casteEl = form.elements.caste, msEl = form.elements.marital_status;
+            const shV = form.elements.show_on_vevaha, shVk = form.elements.show_on_vishvakarma, shRm = form.elements.show_on_remarriage;
+            const syncCrossAdmin = () => {
+                const sk = (siteEl && siteEl.value) || p.site_key || (typeof ACTIVE_SITE !== 'undefined' && ACTIVE_SITE !== 'all' ? ACTIVE_SITE : 'vevaha');
+                const cVal = (casteEl && casteEl.value) || p.caste || '';
+                const msVal = String((msEl && msEl.value) || p.marital_status || '').toLowerCase();
+                const isVish = /vishwakarma|viswakarma|vishwagarma|viswagarma|kammalar/i.test(cVal);
+                const isRem = !!msVal && !msVal.includes('never') && /divorc|widow|awaiting|ongoing/.test(msVal);
+                if (shV && shV.closest('.field')) {
+                    const show = sk !== 'vevaha';
+                    shV.closest('.field').hidden = !show;
+                    if (!show) shV.value = 'true';
+                }
+                if (shVk && shVk.closest('.field')) {
+                    const show = sk !== 'vishvakarma' && isVish;
+                    shVk.closest('.field').hidden = !show;
+                    if (!show && sk !== 'vishvakarma') shVk.value = 'false';
+                }
+                if (shRm && shRm.closest('.field')) {
+                    const show = sk !== 'remarriage' && isRem;
+                    shRm.closest('.field').hidden = !show;
+                    if (!show && sk !== 'remarriage') shRm.value = 'false';
+                }
+            };
+            syncCrossAdmin();
+            if (shV) initial.show_on_vevaha = shV.value;
+            if (shVk) initial.show_on_vishvakarma = shVk.value;
+            if (shRm) initial.show_on_remarriage = shRm.value;
+            if (siteEl) siteEl.addEventListener('change', syncCrossAdmin);
+            if (casteEl) casteEl.addEventListener('change', syncCrossAdmin);
+            if (msEl) msEl.addEventListener('change', syncCrossAdmin);
+        }
         // Choosing a plan fills in the expiry date from that package's validity period
         if (source === 'live' && form.elements.plan_name && form.elements.plan_expiry_date) {
             const planEl = form.elements.plan_name, expEl = form.elements.plan_expiry_date, statusEl = form.elements.membership_status;
@@ -1698,7 +1734,7 @@
             });
             if (body.subcaste === 'Other' && body.subcaste_other) body.subcaste = body.subcaste_other;
             delete body.subcaste_other;
-            ['hide_photo', 'hide_horoscope', 'is_managed', 'is_manually_online', 'preferred_match_horoscope', 'preferred_star_match'].forEach(k => { if (k in body) body[k] = body[k] === 'true'; });
+            ['hide_photo', 'hide_horoscope', 'is_managed', 'is_manually_online', 'preferred_match_horoscope', 'preferred_star_match', 'show_on_vevaha', 'show_on_vishvakarma', 'show_on_remarriage'].forEach(k => { if (k in body) body[k] = body[k] === 'true'; });
             if (!isEdit) ['preferred_match_horoscope', 'preferred_star_match'].forEach(k => { if (body[k] === false) delete body[k]; }); // unticked = nothing to save
             const file = form.elements.photo.files[0];
             if (file && file.size > 5 * 1024 * 1024) {
@@ -3604,7 +3640,7 @@
                 </div>
                 <div class="panel-body" style="font-size:13px;color:var(--muted)">
                   <code>site_key</code> column: <b>${d.has_site_key_column ? 'Detected' : 'Missing (using VM/VK/RM prefix isolation)'}</b> ·
-                  Remarriage legal columns: <b>${d.has_divorce_fields ? 'Detected' : 'Pending SQL migration'}</b>
+                  Vevaha Marumanam legal columns: <b>${d.has_divorce_fields ? 'Detected' : 'Pending SQL migration'}</b>
                 </div>
               </div>
               <div class="grid-2" style="margin-top:0">
