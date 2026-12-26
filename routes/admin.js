@@ -2203,22 +2203,43 @@ router.get('/manual-payments/settings', requireAdmin, (req, res) => {
     const ctx = resolveSiteContext(req, res);
     if (!ctx) return;
     const s = loadSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', defaultManualPaySettings(ctx.effectiveSite));
-    res.json({ ...s, site_key: ctx.effectiveSite });
+    res.json({
+        ...s,
+        site_key: ctx.effectiveSite,
+        status: {
+            gateway_server_switch: process.env.PAYMENTS_ENABLED !== 'false',
+            telegram_switch: process.env.TELEGRAM_ENABLED !== 'false',
+            telegram_token_set: !!process.env.TELEGRAM_BOT_TOKEN
+        }
+    });
 });
 
 router.put('/manual-payments/settings', requireSiteOwner, (req, res) => {
     const ctx = resolveSiteContext(req, res);
     if (!ctx) return;
-    const cur = loadSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', defaultManualPaySettings(ctx.effectiveSite));
-    const next = {
-        ...cur,
-        ...req.body,
-        updated_at: new Date().toISOString(),
-        updated_by: req.adminUser.name || req.adminUser.email
-    };
-    saveSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', next);
-    recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: 'manual_pay_settings_updated' });
-    res.json(next);
+    const targets = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.effectiveSite];
+    let primaryNext = null;
+    for (const sk of targets) {
+        const cur = loadSiteJson(sk, 'manual_pay_settings.json', defaultManualPaySettings(sk));
+        const next = {
+            ...cur,
+            ...req.body,
+            updated_at: new Date().toISOString(),
+            updated_by: req.adminUser.name || req.adminUser.email
+        };
+        saveSiteJson(sk, 'manual_pay_settings.json', next);
+        if (!primaryNext || sk === ctx.effectiveSite) primaryNext = next;
+    }
+    recordAudit({ admin: req.adminUser, site: ctx.siteKey === 'all' ? 'all' : ctx.effectiveSite, action: 'manual_pay_settings_updated' });
+    res.json({
+        ...primaryNext,
+        site_key: ctx.effectiveSite,
+        status: {
+            gateway_server_switch: process.env.PAYMENTS_ENABLED !== 'false',
+            telegram_switch: process.env.TELEGRAM_ENABLED !== 'false',
+            telegram_token_set: !!process.env.TELEGRAM_BOT_TOKEN
+        }
+    });
 });
 
 router.post('/manual-payments/qr', requireSiteOwner, handleMulterError(uploadQr), async (req, res) => {
@@ -2233,13 +2254,18 @@ router.post('/manual-payments/qr', requireSiteOwner, handleMulterError(uploadQr)
         if (upErr) throw upErr;
         const { data } = ctx.db.storage.from('profile-pictures').getPublicUrl(filePath);
 
-        const cur = loadSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', defaultManualPaySettings(ctx.effectiveSite));
-        cur.qr_url = data.publicUrl;
-        cur.updated_at = new Date().toISOString();
-        cur.updated_by = req.adminUser.name || req.adminUser.email;
-        saveSiteJson(ctx.effectiveSite, 'manual_pay_settings.json', cur);
-        recordAudit({ admin: req.adminUser, site: ctx.effectiveSite, action: 'manual_pay_qr_updated' });
-        res.json(cur);
+        const targets = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.effectiveSite];
+        let primaryCur = null;
+        for (const sk of targets) {
+            const cur = loadSiteJson(sk, 'manual_pay_settings.json', defaultManualPaySettings(sk));
+            cur.qr_url = data.publicUrl;
+            cur.updated_at = new Date().toISOString();
+            cur.updated_by = req.adminUser.name || req.adminUser.email;
+            saveSiteJson(sk, 'manual_pay_settings.json', cur);
+            if (!primaryCur || sk === ctx.effectiveSite) primaryCur = cur;
+        }
+        recordAudit({ admin: req.adminUser, site: ctx.siteKey === 'all' ? 'all' : ctx.effectiveSite, action: 'manual_pay_qr_updated' });
+        res.json(primaryCur);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
