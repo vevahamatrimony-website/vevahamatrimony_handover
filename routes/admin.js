@@ -43,7 +43,8 @@ const {
     isVishwakarmaCommunityCaste,
     normalizeSharedSites,
     getSharedSitesFromMeta,
-    invalidateCrossSiteCache
+    invalidateCrossSiteCache,
+    safeWriteProfile
 } = require('../lib/site-isolation');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -3252,7 +3253,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 created_at: nowIso
                             }, offSchema);
 
-                            const { error: upErr } = await db.from('profiles').upsert(payload, { onConflict: 'id' });
+                            const { error: upErr } = await safeWriteProfile(db, payload, { mode: 'upsert', onConflict: 'id' });
                             if (upErr) {
                                 try { await db.auth.admin.deleteUser(authUserId); } catch (_) {}
                                 throw upErr;
@@ -3352,6 +3353,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 mother_name: d.mother || null,
                                 mother_status: d.mother_status || null,
                                 mother_occupation: d.mother_occupation || null,
+                                number_of_brothers: (d.siblings !== undefined && d.siblings !== null && /^\d+$/.test(String(d.siblings).trim())) ? parseInt(String(d.siblings).trim(), 10) : null,
                                 siblings: d.siblings || null,
                                 family_type: d.family_type || null,
                                 family_status: d.family_status || null,
@@ -3376,7 +3378,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 created_at: nowIso
                             }, rowSchema);
 
-                            const { error: insErr } = await rowDb.from('profiles').insert(profilePayload);
+                            const { error: insErr } = await safeWriteProfile(rowDb, profilePayload, { mode: 'insert' });
                             if (insErr) {
                                 try { await rowDb.auth.admin.deleteUser(authUserId); } catch (_) {}
                                 throw insErr;
