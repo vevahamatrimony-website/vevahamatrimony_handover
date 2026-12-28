@@ -2181,31 +2181,6 @@
     let importToken = null;
     let importBatches = [];
 
-    function updateCustomPrefixPreview() {
-        const el = $('#importFormatPreview');
-        if (!el) return;
-        const raw = ($('#importCustomPrefix')?.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
-        if ($('#importCustomPrefix') && $('#importCustomPrefix').value !== raw) $('#importCustomPrefix').value = raw;
-        const pref = raw || 'VM';
-        el.innerHTML = `Sample Member ID format: <b>${esc(pref)}12345678</b> (Custom prefix + 8-digit unique number)`;
-    }
-
-    async function loadImportSeriesOptions() {
-        const sel = $('#importSeriesMode');
-        if (!sel) return;
-        const prevVal = sel.value || 'auto';
-        let opts = '<option value="auto">Auto (match District / Unassigned)</option><option value="custom">Custom prefix (e.g. SM, AM, KM)</option>';
-        try {
-            const targetSite = $('#importTargetSite')?.value || (ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE);
-            const d = await api('/series?site=' + encodeURIComponent(targetSite));
-            (d.series || []).filter(s => s.active !== false).forEach(s => {
-                opts += `<option value="${esc(s.key || s.id)}">${esc(s.city)} (${esc(s.prefix)})</option>`;
-            });
-        } catch (_) {}
-        sel.innerHTML = opts;
-        if (Array.from(sel.options).some(o => o.value === prevVal)) sel.value = prevVal;
-    }
-
     async function loadImportHistory() {
         const body = $('#importHistoryBody');
         const undoTop = $('#undoLastImportBtn');
@@ -2255,22 +2230,11 @@
 
     async function loadImport() {
         $('#offlineSummary').textContent = 'Loading…';
-        const siteSel = $('#importTargetSite');
-        const siteWrap = $('#importSiteWrap');
-        if (siteSel) {
-            if (ACTIVE_SITE !== 'all') {
-                siteSel.value = ACTIVE_SITE;
-                if (siteWrap) siteWrap.style.opacity = '0.85';
-            } else if (siteWrap) {
-                siteWrap.style.opacity = '1';
-            }
-        }
+        const activeTarget = ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE;
         const tXlsx = $('#downloadTemplateXlsx');
         const tCsv = $('#downloadTemplateCsv');
-        const activeTarget = siteSel ? siteSel.value : ACTIVE_SITE;
         if (tXlsx) tXlsx.href = '/api/admin/import/template?site=' + encodeURIComponent(activeTarget);
         if (tCsv) tCsv.href = '/api/admin/import/template?format=csv&site=' + encodeURIComponent(activeTarget);
-        loadImportSeriesOptions();
         loadImportHistory();
         try {
             const s = await api('/import/offline-summary');
@@ -2291,17 +2255,8 @@
         try {
             const fd = new FormData();
             fd.append('file', file);
-            const targetSite = $('#importTargetSite')?.value || (ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE);
+            const targetSite = ACTIVE_SITE === 'all' ? 'vevaha' : ACTIVE_SITE;
             fd.append('target_site', targetSite);
-            const mode = $('#importSeriesMode')?.value || 'auto';
-            if (mode === 'custom') {
-                const cp = ($('#importCustomPrefix')?.value || '').trim().toUpperCase();
-                if (!cp) throw new Error('Please enter a Custom Member ID Prefix (e.g. SM) or switch series mode to Auto.');
-                fd.append('custom_prefix', cp);
-                fd.append('custom_description', ($('#importCustomDesc')?.value || '').trim());
-            } else if (mode !== 'auto') {
-                fd.append('series_id', mode);
-            }
 
             const r = await fetch('/api/admin/import/preview?site=' + encodeURIComponent(targetSite), {
                 method: 'POST',
@@ -2317,19 +2272,6 @@
             box.innerHTML = `<div class="empty" style="color:var(--red)"><i class="fas fa-triangle-exclamation"></i> ${esc(err.message)}</div>`;
         }
     }
-
-    $('#importSeriesMode')?.addEventListener('change', (e) => {
-        const customBox = $('#importCustomSeriesBox');
-        if (customBox) customBox.hidden = e.target.value !== 'custom';
-        updateCustomPrefixPreview();
-    });
-    $('#importCustomPrefix')?.addEventListener('input', updateCustomPrefixPreview);
-    $('#importTargetSite')?.addEventListener('change', () => {
-        const siteVal = $('#importTargetSite').value;
-        if ($('#downloadTemplateXlsx')) $('#downloadTemplateXlsx').href = '/api/admin/import/template?site=' + encodeURIComponent(siteVal);
-        if ($('#downloadTemplateCsv')) $('#downloadTemplateCsv').href = '/api/admin/import/template?format=csv&site=' + encodeURIComponent(siteVal);
-        loadImportSeriesOptions();
-    });
 
     const dropZone = $('#importDropZone');
     if (dropZone) {

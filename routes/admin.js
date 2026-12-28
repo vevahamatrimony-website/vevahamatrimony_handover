@@ -292,14 +292,15 @@ function allocateMemberId(siteKey, seriesId) {
     if (!s) s = (sData.series || [])[0] || sData.online;
 
     if (s && s.next_id) {
-        const nextId = s.next_id;
-        const numPart = parseInt(nextId.replace(/\D/g, ''), 10);
-        const prefix = nextId.replace(/\d+$/, '');
-        s.last_id = nextId;
-        s.next_id = `${prefix}${String(numPart + 1).padStart(nextId.length - prefix.length, '0')}`;
+        const rawNext = String(s.next_id);
+        const numStr = rawNext.replace(/\D/g, '') || '100001';
+        const numPart = parseInt(numStr, 10);
+        const allocated = `${idPrefix}${numStr}`;
+        s.last_id = allocated;
+        s.next_id = `${idPrefix}${String(numPart + 1).padStart(numStr.length, '0')}`;
         s.members = (s.members || 0) + 1;
         saveSiteJson(siteKey, 'series.json', sData);
-        return nextId;
+        return allocated;
     }
 
     const p = s && s.prefix ? s.prefix.replace(/\D/g, '').slice(0, 2) : '10';
@@ -3217,9 +3218,14 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                             job.created.push({ row: item.row, id: authUserId, name: payload.full_name, mobile: phone, member_id: memberId });
                         } else {
                             const d = item.data || {};
+                            const rowTargetSite = d.resolved_home_site || targetSite;
+                            const rowDb = getSupabaseForSite(rowTargetSite);
+                            const rowSchema = rowTargetSite === targetSite ? schema : await detectSchemaColumns(rowDb);
+                            const rowDomainHost = rowTargetSite === 'vevaha' ? 'vevahamatrimony.phone' : `${rowTargetSite}matrimony.phone`;
+
                             const phone = cleanPhone(d.mobile_number || item.mobile);
                             const rawEmail = (d.email_address || '').trim().toLowerCase();
-                            const accountEmail = (rawEmail && rawEmail.includes('@')) ? rawEmail : `${phone}@${domainHost}`;
+                            const accountEmail = (rawEmail && rawEmail.includes('@')) ? rawEmail : `${phone}@${rowDomainHost}`;
 
                             let memberId = d.member_id;
                             if (!memberId) {
@@ -3227,14 +3233,14 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                     const cp = item.series.prefix;
                                     memberId = `${cp}${Math.floor(10000000 + Math.random() * 90000000)}`;
                                 } else {
-                                    memberId = allocateMemberId(targetSite, item.series?.key || 'unassigned');
+                                    memberId = allocateMemberId(rowTargetSite, item.series?.key || 'unassigned');
                                 }
                             }
 
-                            const msRaw = d.marital_status || (targetSite === 'remarriage' ? 'Divorced' : 'Never Married');
-                            const isOngoing = targetSite === 'remarriage' && /ongoing|awaiting/i.test(msRaw);
-                            const finalCaste = targetSite === 'vishvakarma' ? 'Vishwakarma' : (d.caste || null);
-                            const sharedSites = normalizeSharedSites(d.show_flags, targetSite, {
+                            const msRaw = d.marital_status || (rowTargetSite === 'remarriage' ? 'Divorced' : 'Never Married');
+                            const isOngoing = (rowTargetSite === 'remarriage' || d.show_flags?.show_on_remarriage) && /ongoing|awaiting/i.test(msRaw);
+                            const finalCaste = rowTargetSite === 'vishvakarma' ? 'Vishwakarma' : (d.caste || null);
+                            const sharedSites = normalizeSharedSites(d.show_flags, rowTargetSite, {
                                 caste: finalCaste,
                                 marital_status: msRaw
                             });
@@ -3242,22 +3248,22 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 ? Number(String(d.weight).replace(/[^0-9.]/g, ''))
                                 : null;
 
-                            const authUserId = await createAuthForImport(db, accountEmail, '123456', {
+                            const authUserId = await createAuthForImport(rowDb, accountEmail, '123456', {
                                 full_name: d.full_name || item.name,
                                 mobile: phone,
-                                site_key: targetSite,
+                                site_key: rowTargetSite,
                                 must_change: true,
                                 kyc_required: true,
                                 kyc_completed: false,
                                 shared_sites: sharedSites,
                                 imported_source: `excel:${session.file}`,
                                 imported_at: nowIso
-                            }, domainHost, phone);
+                            }, rowDomainHost, phone);
 
                             const profilePayload = sanitizeProfilePayloadForSchema({
                                 id: authUserId,
                                 member_id: memberId,
-                                site_key: targetSite,
+                                site_key: rowTargetSite,
                                 registering_on_behalf_of: d.on_behalf_of || null,
                                 full_name: d.full_name || item.name || 'Member',
                                 gender: (d.gender || item.gender || 'male').toLowerCase().startsWith('f') ? 'female' : 'male',
@@ -3277,7 +3283,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 drinking_habits: d.drinking_habits || null,
                                 marital_status: msRaw,
                                 divorce_ongoing_restricted: isOngoing,
-                                remarriage_verified_finalized: targetSite === 'remarriage' && !isOngoing && /divorced/i.test(msRaw),
+                                remarriage_verified_finalized: (rowTargetSite === 'remarriage' || sharedSites.includes('remarriage')) && !isOngoing && /divorced/i.test(msRaw),
                                 education: d.education || null,
                                 studied_at: d.studied_at || null,
                                 employment_status: d.employment_status || null,
@@ -3302,7 +3308,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 family_values: d.family_values || null,
                                 property: d.property || null,
                                 about_myself: d.about_myself || null,
-                                religion: targetSite === 'vishvakarma' ? 'Hindu' : (d.religion || 'Hindu'),
+                                religion: rowTargetSite === 'vishvakarma' ? 'Hindu' : (d.religion || 'Hindu'),
                                 caste: finalCaste,
                                 subcaste: d.subcaste || null,
                                 mother_tongue: d.mother_tongue || null,
@@ -3317,14 +3323,15 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 hide_photo: false,
                                 profile_status: 'pending_verification',
                                 created_at: nowIso
-                            }, schema);
+                            }, rowSchema);
 
-                            const { error: insErr } = await db.from('profiles').insert(profilePayload);
+                            const { error: insErr } = await rowDb.from('profiles').insert(profilePayload);
                             if (insErr) {
-                                try { await db.auth.admin.deleteUser(authUserId); } catch (_) {}
+                                try { await rowDb.auth.admin.deleteUser(authUserId); } catch (_) {}
                                 throw insErr;
                             }
-                            await syncUserPrivacyMetadata(db, authUserId, {
+                            await syncUserPrivacyMetadata(rowDb, authUserId, {
+                                site_key: rowTargetSite,
                                 must_change: true,
                                 kyc_required: true,
                                 kyc_completed: false,
@@ -3337,9 +3344,9 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                                 memberId,
                                 password: '123456',
                                 candidateName: profilePayload.full_name,
-                                siteUrl: SITES[targetSite]?.domain
+                                siteUrl: SITES[rowTargetSite]?.domain
                             }).catch(() => {});
-                            job.created.push({ row: item.row, id: authUserId, name: profilePayload.full_name, mobile: phone, member_id: memberId });
+                            job.created.push({ row: item.row, id: authUserId, name: profilePayload.full_name, mobile: phone, member_id: memberId, site_key: rowTargetSite });
                         }
                     } catch (rowErr) {
                         job.failed.push({ row: item.row, name: item.name, mobile: item.mobile, error: rowErr.message });
@@ -3358,7 +3365,7 @@ router.post('/import/commit', requireSiteOwner, async (req, res) => {
                         failedCount: job.failed.length,
                         created_by: adminName,
                         created_at: nowIso,
-                        members: job.created.map(c => ({ id: c.id, member_id: c.member_id, name: c.name, mobile: c.mobile }))
+                        members: job.created.map(c => ({ id: c.id, member_id: c.member_id, name: c.name, mobile: c.mobile, site_key: c.site_key || targetSite }))
                     });
                     recordAudit({ admin: req.adminUser, site: targetSite, action: session.mode === 'offline' ? 'offline_bulk_activated' : 'bulk_import_completed', detail: `${job.created.length} created from ${session.file}` });
                 }
@@ -3413,7 +3420,8 @@ router.post('/import/history/:id/undo', requireSiteOwner, async (req, res) => {
         for (const m of (batch.members || [])) {
             if (!m?.id) continue;
             try {
-                await deleteMemberCompletely(db, 'live', m.id, req.adminUser);
+                const mDb = getSupabaseForSite(m.site_key || targetSite);
+                await deleteMemberCompletely(mDb, 'live', m.id, req.adminUser);
                 removedCount++;
             } catch (_) {}
         }
