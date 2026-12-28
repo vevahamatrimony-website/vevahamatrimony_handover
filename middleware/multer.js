@@ -31,6 +31,16 @@ const uploadDocument = multer({
     limits: { fileSize: 10 * 1024 * 1024 } // 10 MB
 }).single('document');
 
+// Bulk import spreadsheets (accepts 'file', 'document', or 'databaseFile')
+const uploadImportFile = multer({
+    storage,
+    limits: { fileSize: 100 * 1024 * 1024 } // 100 MB
+}).fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'document', maxCount: 1 },
+    { name: 'databaseFile', maxCount: 1 }
+]);
+
 // Horoscopes — any format allowed per spec
 const uploadHoroscope = multer({
     storage,
@@ -52,4 +62,4 @@ function handleMulterError(upload) {
     };
 }
 
-module.exports = { uploadPhoto, uploadQr, uploadDocument, uploadHoroscope, handleMulterError };
+module.exports = { uploadPhoto, uploadQr, uploadDocument, uploadImportFile, uploadHoroscope, handleMulterError };

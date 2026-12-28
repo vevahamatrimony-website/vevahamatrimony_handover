@@ -12,10 +12,11 @@ const {
     generateAdminToken,
     ALL_SITE_KEYS
 } = require('../middleware/adminAuth');
-const { uploadPhoto, uploadQr, uploadDocument, handleMulterError } = require('../middleware/multer');
+const { uploadPhoto, uploadQr, uploadDocument, uploadImportFile, handleMulterError } = require('../middleware/multer');
 const { scanImageForPhoneNumber } = require('../lib/image-phone-detector');
 const { sendCredentialsSMS } = require('../lib/msg91');
 const { getTelegramStatus, escapeHtml, sendTelegramMessage } = require('../lib/telegram');
+const adminImport = require('../lib/admin-import');
 const {
     SITES,
     SITE_KEYS,
@@ -1781,12 +1782,31 @@ router.post('/kyc/:id/reject', requireAdmin, async (req, res) => {
 // ══════════════════════════════════════════════════════════════
 // 6. LOGIN CREDENTIALS
 // ══════════════════════════════════════════════════════════════
+async function loadAuthMetaMap(db) {
+    const map = new Map();
+    try {
+        let page = 1;
+        while (page <= 10) {
+            const { data, error } = await db.auth.admin.listUsers({ page, perPage: 500 });
+            if (error || !data?.users?.length) break;
+            for (const u of data.users) {
+                if (u?.id) map.set(u.id, u.user_metadata || {});
+            }
+            if (data.users.length < 500) break;
+            page++;
+        }
+    } catch (_) {}
+    return map;
+}
+
 router.get('/credentials', requireAdmin, async (req, res) => {
     try {
         const ctx = resolveSiteContext(req, res);
         if (!ctx) return;
         const schema = await detectSchemaColumns(ctx.db);
-        const limit = Math.min(200, parseInt(req.query.limit) || 50);
+        const limit = Math.min(200, parseInt(req.query.limit) || 25);
+        const page = Math.max(1, parseInt(req.query.page) || 1);
+        const statusFilter = String(req.query.status || 'all').toLowerCase();
         const search = (req.query.search || '').trim().toLowerCase();
 
         let q = ctx.db.from('profiles')
@@ -1795,33 +1815,63 @@ router.get('/credentials', requireAdmin, async (req, res) => {
         q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
 
         if (search) {
-            q = q.or(`member_id.ilike.%${search}%,full_name.ilike.%${search}%,mobile_number.ilike.%${search}%`);
+            q = q.or(`member_id.ilike.%${search}%,full_name.ilike.%${search}%,mobile_number.ilike.%${search}%,city.ilike.%${search}%`);
         }
 
-        q = q.order('created_at', { ascending: false }).limit(limit);
+        q = q.order('created_at', { ascending: false }).limit(1000);
         const { data, error } = await q;
         if (error) throw error;
 
-        const rows = (data || []).map(r => ({
-            id: r.id,
-            site_key: detectProfileSiteKey(r),
-            member_id: r.member_id,
-            full_name: r.full_name || 'Member',
-            mobile: r.mobile_number,
-            gender: r.gender,
-            city: r.city || '',
-            photo: r.profile_picture_url || null,
-            is_blocked: r.is_blocked === true,
-            login_email: r.email_address || null,
-            must_change: false,
-            imported_at: r.created_at,
-            source: 'live',
-            password_changed_at: null,
-            whatsapp_sent_at: null,
-            last_sign_in_at: r.last_seen
-        }));
+        const metaMap = await loadAuthMetaMap(ctx.db);
+        const allRows = (data || []).map(r => {
+            const meta = metaMap.get(r.id) || {};
+            const mustChange = meta.must_change === true;
+            return {
+                id: r.id,
+                site_key: detectProfileSiteKey(r),
+                member_id: r.member_id,
+                full_name: r.full_name || 'Member',
+                mobile: r.mobile_number,
+                gender: r.gender,
+                city: r.city || '',
+                photo: r.profile_picture_url || null,
+                is_blocked: r.is_blocked === true,
+                login_email: r.email_address || null,
+                must_change: mustChange,
+                imported_at: meta.imported_at || r.created_at,
+                source: meta.imported_source || 'live',
+                password_changed_at: meta.password_changed_at || null,
+                whatsapp_sent_at: meta.whatsapp_sent_at || null,
+                last_sign_in_at: r.last_seen
+            };
+        });
 
-        res.json({ rows, total: rows.length });
+        const counts = {
+            pending: allRows.filter(r => r.must_change).length,
+            changed: allRows.filter(r => !r.must_change).length,
+            all: allRows.length
+        };
+
+        let filtered = allRows;
+        if (statusFilter === 'pending') filtered = allRows.filter(r => r.must_change);
+        else if (statusFilter === 'changed') filtered = allRows.filter(r => !r.must_change);
+
+        const total = filtered.length;
+        const pages = Math.max(1, Math.ceil(total / limit));
+        const offset = (page - 1) * limit;
+        const rows = filtered.slice(offset, offset + limit);
+
+        const siteDomain = SITES[ctx.effectiveSite]?.domain || 'https://vevahamatrimony.com';
+        res.json({
+            rows,
+            total,
+            page,
+            limit,
+            pages,
+            counts,
+            login_url: `${siteDomain}/login.html`,
+            default_password: '123456'
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1839,10 +1889,16 @@ router.post('/credentials/:id/reset', requireAdmin, async (req, res) => {
         if (!phone || phone.length < 10) return res.status(400).json({ error: 'Member does not have a valid mobile number' });
 
         const sk = detectProfileSiteKey(member);
-        const prefixWord = sk === 'vishvakarma' ? 'Vishvakarma' : (sk === 'remarriage' ? 'Remarriage' : 'Vevaha');
-        const newPassword = `${prefixWord}@${Math.floor(1000 + Math.random() * 9000)}`;
+        const newPassword = (req.body && req.body.password && String(req.body.password).trim()) || '123456';
 
-        try { await ctx.db.auth.admin.updateUserById(id, { password: newPassword }); } catch (_) {}
+        try {
+            const { data: curUser } = await ctx.db.auth.admin.getUserById(id);
+            const curMeta = curUser?.user?.user_metadata || {};
+            await ctx.db.auth.admin.updateUserById(id, {
+                password: newPassword,
+                user_metadata: { ...curMeta, must_change: true, password_changed_at: null }
+            });
+        } catch (_) {}
 
         const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: newPassword, candidateName: member.full_name, siteUrl: SITES[sk]?.domain });
         recordAudit({ admin: req.adminUser, site: sk, action: 'credentials_reset', member_id: member.member_id });
@@ -1862,8 +1918,7 @@ router.post('/credentials/:id/send-sms', requireAdmin, async (req, res) => {
 
         const phone = cleanPhone(member.mobile_number);
         const sk = detectProfileSiteKey(member);
-        const prefixWord = sk === 'vishvakarma' ? 'Vishvakarma' : (sk === 'remarriage' ? 'Remarriage' : 'Vevaha');
-        const tempPw = req.body.password || `${prefixWord}@${Math.floor(1000 + Math.random() * 9000)}`;
+        const tempPw = req.body.password || '123456';
         const smsRes = await sendCredentialsSMS({ mobile: phone, memberId: member.member_id, password: tempPw, candidateName: member.full_name, siteUrl: SITES[sk]?.domain });
         res.json(smsRes);
     } catch (err) {
@@ -1871,8 +1926,20 @@ router.post('/credentials/:id/send-sms', requireAdmin, async (req, res) => {
     }
 });
 
-router.post('/credentials/:id/whatsapp-sent', requireAdmin, (req, res) => {
-    res.json({ success: true, timestamp: new Date().toISOString() });
+router.post('/credentials/:id/whatsapp-sent', requireAdmin, async (req, res) => {
+    const ts = new Date().toISOString();
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (ctx) {
+            const { data: curUser } = await ctx.db.auth.admin.getUserById(req.params.id);
+            if (curUser?.user) {
+                await ctx.db.auth.admin.updateUserById(req.params.id, {
+                    user_metadata: { ...(curUser.user.user_metadata || {}), whatsapp_sent_at: ts }
+                });
+            }
+        }
+    } catch (_) {}
+    res.json({ success: true, timestamp: ts });
 });
 
 // ══════════════════════════════════════════════════════════════
@@ -2946,31 +3013,455 @@ router.get('/audit', requireAdmin, (req, res) => {
 // ══════════════════════════════════════════════════════════════
 // 16. BULK IMPORT & OFFLINE PROVISIONING
 // ══════════════════════════════════════════════════════════════
-router.post('/import/preview', requireOwner, handleMulterError(uploadDocument), async (req, res) => {
-    res.json({ success: true, total: 0, valid: 0, invalid: 0, rows: [] });
+async function createAuthForImport(db, accountEmail, password, metadata, fallbackDomainHost, phone) {
+    const { data: newAuth, error: authErr } = await db.auth.admin.createUser({
+        email: accountEmail,
+        password,
+        email_confirm: true,
+        user_metadata: metadata
+    });
+    if (!authErr && newAuth?.user?.id) return newAuth.user.id;
+    const altEmail = `${phone}.${Date.now()}_${Math.random().toString(36).slice(2, 6)}@${fallbackDomainHost}`;
+    const { data: altAuth, error: altErr } = await db.auth.admin.createUser({
+        email: altEmail,
+        password,
+        email_confirm: true,
+        user_metadata: metadata
+    });
+    if (altErr || !altAuth?.user?.id) throw new Error(authErr?.message || altErr?.message || 'Auth creation failed');
+    return altAuth.user.id;
+}
+
+function recordImportBatch(siteKey, batch) {
+    const hist = loadSiteJson(siteKey, 'import_batches.json', { batches: [] });
+    hist.batches = Array.isArray(hist.batches) ? hist.batches : [];
+    hist.batches.unshift(batch);
+    if (hist.batches.length > 30) hist.batches = hist.batches.slice(0, 30);
+    saveSiteJson(siteKey, 'import_batches.json', hist);
+}
+
+router.post('/import/preview', requireSiteOwner, handleMulterError(uploadImportFile), async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+
+        const targetSite = normalizeSiteKey(req.body?.target_site || req.query.target_site || ctx.effectiveSite);
+        const siteToUse = targetSite === 'all' ? ctx.effectiveSite : targetSite;
+        if (!canAccessSite(req.adminUser, siteToUse)) {
+            return res.status(403).json({ error: `Forbidden: You do not have access to ${siteToUse}` });
+        }
+
+        const file = req.file || (req.files && (req.files.file?.[0] || req.files.document?.[0] || req.files.databaseFile?.[0]));
+        if (!file) return res.status(400).json({ error: 'Please choose an Excel (.xlsx, .xls), CSV, or JSON file to upload.' });
+
+        const parsed = adminImport.parseUploadBuffer(file);
+        const db = getSupabaseForSite(siteToUse);
+        const schema = await detectSchemaColumns(db);
+
+        let existQ = db.from('profiles').select('mobile_number, member_id, site_key');
+        existQ = applyAdminSiteScope(existQ, schema, siteToUse, 'profiles', ctx.allowedSites);
+        const { data: existRows, error: exErr } = await existQ;
+        if (exErr) throw exErr;
+
+        const existingMobiles = new Set();
+        const existingMemberIds = new Set();
+        (existRows || []).forEach(r => {
+            const p = cleanPhone(r.mobile_number);
+            if (p.length >= 10) existingMobiles.add(p);
+            if (r.member_id) existingMemberIds.add(String(r.member_id).trim().toUpperCase());
+        });
+
+        let customSeries = null;
+        if (req.body?.custom_prefix) {
+            const cleanPrefix = String(req.body.custom_prefix).toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+            if (cleanPrefix) {
+                customSeries = {
+                    enabled: true,
+                    prefix: cleanPrefix,
+                    description: String(req.body.custom_description || `Custom (${cleanPrefix})`).trim()
+                };
+            }
+        }
+        const fixedSeriesKey = String(req.body?.series_id || '').trim();
+        const seriesCfg = loadSiteJson(siteToUse, 'series.json', defaultSeriesTemplate(siteToUse));
+
+        const preview = adminImport.createPreviewSession({
+            fileName: parsed.fileName,
+            targetSite: siteToUse,
+            siteMeta: getSiteMeta(siteToUse),
+            parsedRows: parsed.normalizedRows,
+            unknownColumns: parsed.unknownColumns,
+            existingMobiles,
+            existingMemberIds,
+            seriesCfg,
+            customSeries,
+            fixedSeriesKey,
+            totalCount: parsed.total
+        });
+
+        res.json({
+            token: preview.token,
+            file: preview.file,
+            target_site: preview.target_site,
+            total: preview.total,
+            ready: preview.ready,
+            skipped: preview.skipped,
+            with_warnings: preview.with_warnings,
+            by_series: preview.by_series,
+            unknown_columns: preview.unknown_columns,
+            rows: preview.rows.map(({ row, ok, name, mobile, gender, series, reasons, warnings }) => ({
+                row, ok, name, mobile, gender, series, reasons, warnings
+            }))
+        });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
 });
 
-router.post('/import/commit', requireOwner, async (req, res) => {
-    res.json({ success: true, inserted: 0 });
+router.post('/import/commit', requireSiteOwner, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const { token, rows: selectedRows } = req.body || {};
+        if (!token) return res.status(400).json({ error: 'Import preview token missing or expired. Please re-upload the file.' });
+
+        const session = adminImport.consumePreviewSession(token);
+        if (!session) return res.status(400).json({ error: 'Import preview expired. Please preview the file again.' });
+
+        const wantedSet = Array.isArray(selectedRows) && selectedRows.length
+            ? new Set(selectedRows.map(Number))
+            : null;
+        const toProcess = session.rows.filter(r => r.ok && (!wantedSet || wantedSet.has(Number(r.row))));
+        if (!toProcess.length) return res.status(400).json({ error: 'No ready rows selected for import.' });
+
+        const targetSite = session.target_site || ctx.effectiveSite;
+        const db = getSupabaseForSite(targetSite);
+        const schema = await detectSchemaColumns(db);
+        const job = adminImport.createJobRecord(toProcess.length, session.mode, session.file, targetSite);
+        const adminName = req.adminUser?.name || req.adminUser?.email || 'Admin';
+
+        res.json({ success: true, job_id: job.id, total: toProcess.length });
+
+        setImmediate(async () => {
+            const domainHost = targetSite === 'vevaha' ? 'vevahamatrimony.phone' : `${targetSite}matrimony.phone`;
+            const nowIso = new Date().toISOString();
+            try {
+                for (const item of toProcess) {
+                    try {
+                        if (session.mode === 'offline' && item.offlineRecord) {
+                            const off = item.offlineRecord;
+                            const sk = detectProfileSiteKey(off) || targetSite;
+                            const phone = cleanPhone(off.phone || off.whatsapp);
+                            const offDomain = sk === 'vevaha' ? 'vevahamatrimony.phone' : `${sk}matrimony.phone`;
+                            const accountEmail = (off.email && String(off.email).includes('@')) ? String(off.email).trim().toLowerCase() : `${phone}@${offDomain}`;
+                            const authUserId = await createAuthForImport(db, accountEmail, '123456', {
+                                full_name: off.full_name || 'Member',
+                                mobile: phone,
+                                site_key: sk,
+                                must_change: true,
+                                imported_source: 'offline-activation',
+                                imported_at: nowIso
+                            }, offDomain, phone);
+
+                            const memberId = off.member_id || allocateMemberId(sk, 'online');
+                            const offSchema = await detectSchemaColumns(db);
+                            const payload = sanitizeProfilePayloadForSchema({
+                                id: authUserId,
+                                site_key: sk,
+                                member_id: memberId,
+                                full_name: off.full_name || 'Member',
+                                gender: (off.gender || 'male').toLowerCase().includes('female') ? 'female' : 'male',
+                                mobile_number: phone,
+                                email_address: accountEmail.endsWith('.phone') ? '' : accountEmail,
+                                date_of_birth: formatDbDate(off.dob),
+                                time_of_birth: formatDbTime(off.birth_time),
+                                place_of_birth: off.birth_place || null,
+                                height: off.height || null,
+                                education: off.education || null,
+                                job_roles: off.job || null,
+                                annual_income: off.monthly_income || null,
+                                father_name: off.father || null,
+                                mother_name: off.mother || null,
+                                caste: sk === 'vishvakarma' ? 'Vishwakarma' : (off.caste || null),
+                                gotra: off.gotra || null,
+                                rasi: off.rasi || null,
+                                star: off.star || null,
+                                city: off.city || null,
+                                locality: off.address || null,
+                                profile_picture_url: off.profile_picture_url || null,
+                                horoscope_file_path: off.jathagam_url || null,
+                                plan_name: 'free',
+                                is_verified: true,
+                                is_blocked: false,
+                                hide_photo: false,
+                                profile_status: 'verified',
+                                created_at: nowIso
+                            }, offSchema);
+
+                            const { error: upErr } = await db.from('profiles').upsert(payload, { onConflict: 'id' });
+                            if (upErr) {
+                                try { await db.auth.admin.deleteUser(authUserId); } catch (_) {}
+                                throw upErr;
+                            }
+                            await db.from('offline_members').delete().eq('id', off.id);
+                            sendCredentialsSMS({ mobile: phone, memberId, password: '123456', candidateName: off.full_name, siteUrl: SITES[sk]?.domain }).catch(() => {});
+                            job.created.push({ row: item.row, id: authUserId, name: payload.full_name, mobile: phone, member_id: memberId });
+                        } else {
+                            const d = item.data || {};
+                            const phone = cleanPhone(d.mobile_number || item.mobile);
+                            const rawEmail = (d.email_address || '').trim().toLowerCase();
+                            const accountEmail = (rawEmail && rawEmail.includes('@')) ? rawEmail : `${phone}@${domainHost}`;
+
+                            let memberId = d.member_id;
+                            if (!memberId) {
+                                if (item.series?.key?.startsWith('custom:')) {
+                                    const cp = item.series.prefix;
+                                    memberId = `${cp}${Math.floor(10000000 + Math.random() * 90000000)}`;
+                                } else {
+                                    memberId = allocateMemberId(targetSite, item.series?.key || 'unassigned');
+                                }
+                            }
+
+                            const authUserId = await createAuthForImport(db, accountEmail, '123456', {
+                                full_name: d.full_name || item.name,
+                                mobile: phone,
+                                site_key: targetSite,
+                                must_change: true,
+                                imported_source: `excel:${session.file}`,
+                                imported_at: nowIso
+                            }, domainHost, phone);
+
+                            const msRaw = d.marital_status || (targetSite === 'remarriage' ? 'Divorced' : 'Never Married');
+                            const isOngoing = targetSite === 'remarriage' && /ongoing|awaiting/i.test(msRaw);
+                            const profilePayload = sanitizeProfilePayloadForSchema({
+                                id: authUserId,
+                                member_id: memberId,
+                                site_key: targetSite,
+                                full_name: d.full_name || item.name || 'Member',
+                                gender: (d.gender || item.gender || 'male').toLowerCase().startsWith('f') ? 'female' : 'male',
+                                mobile_number: phone,
+                                email_address: accountEmail.endsWith('.phone') ? '' : accountEmail,
+                                date_of_birth: d.date_of_birth || null,
+                                time_of_birth: d.time_of_birth || null,
+                                place_of_birth: d.birth_place || null,
+                                height: d.height || null,
+                                marital_status: msRaw,
+                                divorce_ongoing_restricted: isOngoing,
+                                remarriage_verified_finalized: targetSite === 'remarriage' && !isOngoing && /divorced/i.test(msRaw),
+                                education: d.education || null,
+                                job_roles: d.job || null,
+                                annual_income: d.monthly_income || null,
+                                father_name: d.father || null,
+                                mother_name: d.mother || null,
+                                siblings: d.siblings || null,
+                                property: d.property || null,
+                                religion: targetSite === 'vishvakarma' ? 'Hindu' : (d.religion || 'Hindu'),
+                                caste: targetSite === 'vishvakarma' ? 'Vishwakarma' : (d.caste || null),
+                                subcaste: d.subcaste || null,
+                                gotra: d.gotra || null,
+                                rasi: d.rasi || null,
+                                star: d.star || null,
+                                city: d.city || d.district || null,
+                                state: d.state || null,
+                                locality: d.address || null,
+                                expectations: d.expectations || null,
+                                profile_picture_url: d.profile_picture_url || null,
+                                horoscope_file_path: d.jathagam_url || null,
+                                plan_name: d.plan_name || 'free',
+                                is_verified: true,
+                                is_blocked: false,
+                                hide_photo: false,
+                                profile_status: 'verified',
+                                created_at: nowIso
+                            }, schema);
+
+                            const { error: insErr } = await db.from('profiles').insert(profilePayload);
+                            if (insErr) {
+                                try { await db.auth.admin.deleteUser(authUserId); } catch (_) {}
+                                throw insErr;
+                            }
+                            job.created.push({ row: item.row, id: authUserId, name: profilePayload.full_name, mobile: phone, member_id: memberId });
+                        }
+                    } catch (rowErr) {
+                        job.failed.push({ row: item.row, name: item.name, mobile: item.mobile, error: rowErr.message });
+                    }
+                    job.done++;
+                    await new Promise(r => setTimeout(r, 40));
+                }
+
+                if (job.created.length > 0) {
+                    recordImportBatch(targetSite, {
+                        id: job.id,
+                        site_key: targetSite,
+                        mode: session.mode,
+                        fileName: session.file,
+                        membersCount: job.created.length,
+                        failedCount: job.failed.length,
+                        created_by: adminName,
+                        created_at: nowIso,
+                        members: job.created.map(c => ({ id: c.id, member_id: c.member_id, name: c.name, mobile: c.mobile }))
+                    });
+                    recordAudit({ admin: req.adminUser, site: targetSite, action: session.mode === 'offline' ? 'offline_bulk_activated' : 'bulk_import_completed', detail: `${job.created.length} created from ${session.file}` });
+                }
+                invalidateCrossSiteCache();
+                job.status = 'done';
+            } catch (fatalErr) {
+                job.error = fatalErr.message;
+                job.status = 'done';
+            }
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
-router.get('/import/template', requireOwner, (req, res) => {
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', 'attachment; filename=matrimony_offline_import_template.csv');
-    res.send('Member ID,Full Name,Gender,DOB,Birth Time,Birth Place,Phone,Caste,Subcaste,Gotra,Rasi,Star,Education,Job,Monthly Income\n');
+router.get('/import/jobs/:id', requireSiteOwner, (req, res) => {
+    const job = adminImport.getJobRecord(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Import job not found or expired' });
+    res.json(job);
 });
 
-router.get('/import/offline-summary', requireOwner, async (req, res) => {
+router.get('/import/history', requireSiteOwner, (req, res) => {
     const ctx = resolveSiteContext(req, res);
     if (!ctx) return;
-    const schema = await detectSchemaColumns(ctx.db);
-    let q = ctx.db.from('offline_members').select('id', { count: 'exact', head: true });
-    q = applyAdminSiteScope(q, schema, ctx.siteKey, 'offline_members', ctx.allowedSites);
-    const { count } = await q;
-    res.json({ total: count || 0, series: {} });
+    const sitesToRead = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.effectiveSite];
+    let batches = [];
+    for (const sk of sitesToRead) {
+        const hist = loadSiteJson(sk, 'import_batches.json', { batches: [] });
+        (hist.batches || []).forEach(b => batches.push({ ...b, site_key: b.site_key || sk }));
+    }
+    batches.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    res.json({ batches: batches.slice(0, 30) });
 });
 
-router.post('/import/offline-preview', requireOwner, (req, res) => res.json({ rows: [] }));
+router.post('/import/history/:id/undo', requireSiteOwner, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const batchId = req.params.id;
+        const sitesToCheck = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.effectiveSite];
+
+        let targetSite = null, histData = null, batch = null;
+        for (const sk of sitesToCheck) {
+            const h = loadSiteJson(sk, 'import_batches.json', { batches: [] });
+            const found = (h.batches || []).find(b => String(b.id) === String(batchId));
+            if (found) { targetSite = sk; histData = h; batch = found; break; }
+        }
+        if (!batch) return res.status(404).json({ error: 'Upload batch not found in history' });
+
+        const db = getSupabaseForSite(targetSite);
+        let removedCount = 0;
+        for (const m of (batch.members || [])) {
+            if (!m?.id) continue;
+            try {
+                await deleteMemberCompletely(db, 'live', m.id, req.adminUser);
+                removedCount++;
+            } catch (_) {}
+        }
+
+        histData.batches = (histData.batches || []).filter(b => String(b.id) !== String(batchId));
+        saveSiteJson(targetSite, 'import_batches.json', histData);
+        recordAudit({ admin: req.adminUser, site: targetSite, action: 'import_batch_undone', detail: `${batch.fileName} (${removedCount} removed)` });
+
+        res.json({ success: true, removedCount, fileName: batch.fileName });
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
+router.get('/import/template', requireSiteOwner, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        const siteName = ctx ? (getSiteMeta(ctx.effectiveSite)?.name || 'Vevaha Matrimony') : 'Vevaha Matrimony';
+        if (String(req.query.format || '').toLowerCase() === 'csv') {
+            res.setHeader('Content-Type', 'text/csv');
+            res.setHeader('Content-Disposition', 'attachment; filename=matrimony_offline_import_template.csv');
+            return res.send('Full Name,Mobile Number,Gender,DOB,Birth Time,Birth Place,Height,District,Address,Marital Status,Caste,Subcaste,Gotra,Rasi,Star,Education,Job,Monthly Income,Father Name,Mother Name,Email,Member ID\n');
+        }
+        const buf = await adminImport.buildTemplateWorkbook(siteName);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename=matrimony_offline_import_template.xlsx');
+        res.send(Buffer.from(buf));
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.get('/import/offline-summary', requireSiteOwner, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const schema = await detectSchemaColumns(ctx.db);
+        let q = ctx.db.from('offline_members').select('id', { count: 'exact', head: true });
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'offline_members', ctx.allowedSites);
+        const { count } = await q;
+
+        let activated = 0;
+        try {
+            const metaMap = await loadAuthMetaMap(ctx.db);
+            for (const m of metaMap.values()) {
+                if (m?.imported_source === 'offline-activation') {
+                    if (ctx.siteKey === 'all' || m.site_key === ctx.effectiveSite || m.site_key === ctx.siteKey) {
+                        activated++;
+                    }
+                }
+            }
+        } catch (_) {}
+
+        const remaining = count || 0;
+        res.json({ remaining, activated, total: remaining, series: {} });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+router.post('/import/offline-preview', requireSiteOwner, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const schema = await detectSchemaColumns(ctx.db);
+        const ids = Array.isArray(req.body?.ids) && req.body.ids.length ? req.body.ids : null;
+
+        let q = ctx.db.from('offline_members').select('*').order('created_at', { ascending: false });
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'offline_members', ctx.allowedSites);
+        if (ids) q = q.in('id', ids);
+
+        const { data: offlineRecords, error: offErr } = await q;
+        if (offErr) throw offErr;
+
+        let liveQ = ctx.db.from('profiles').select('mobile_number, site_key');
+        liveQ = applyAdminSiteScope(liveQ, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
+        const { data: liveRows } = await liveQ;
+        const existingMobiles = new Set();
+        (liveRows || []).forEach(r => {
+            const p = cleanPhone(r.mobile_number);
+            if (p.length >= 10) existingMobiles.add(p);
+        });
+
+        const preview = adminImport.createOfflinePreviewSession({
+            offlineRecords: offlineRecords || [],
+            targetSite: ctx.effectiveSite,
+            existingMobiles
+        });
+
+        res.json({
+            token: preview.token,
+            file: preview.file,
+            target_site: preview.target_site,
+            total: preview.total,
+            ready: preview.ready,
+            skipped: preview.skipped,
+            with_warnings: preview.with_warnings,
+            by_series: preview.by_series,
+            unknown_columns: [],
+            rows: preview.rows.map(({ row, ok, name, mobile, gender, series, reasons, warnings }) => ({
+                row, ok, name, mobile, gender, series, reasons, warnings
+            }))
+        });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
 
 router.post('/offline/provision-login', requireAdmin, async (req, res) => {
     try {
