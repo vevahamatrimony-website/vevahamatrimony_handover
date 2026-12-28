@@ -10,8 +10,11 @@ const {
     profileBelongsToSite,
     generateSiteMemberId,
     sanitizeProfilePayloadForSchema,
+    getUserPrivacyMetadata,
     syncUserPrivacyMetadata,
-    normalizeSharedSites
+    normalizeSharedSites,
+    attachOnboardingFlags,
+    promoteOfflineMemberOnLogin
 } = require('../lib/site-isolation');
 const siteConfig = require('../config/site');
 
@@ -396,6 +399,13 @@ router.post('/login-mobile-otp', async (req, res) => {
         }
 
         if (!profile) {
+            const promoted = await promoteOfflineMemberOnLogin(supabaseAdmin, mobile, siteConfig);
+            if (promoted?.profile) {
+                profile = promoted.profile;
+            }
+        }
+
+        if (!profile) {
             return res.status(404).json({ error: 'No account found with this mobile number. Please register first.' });
         }
 
@@ -409,13 +419,17 @@ router.post('/login-mobile-otp', async (req, res) => {
 
         // ── Step 3: Determine user email for Supabase session ─
         let userEmail = null;
+        let authMeta = {};
 
-        // Try getting email from auth.users first
+        // Try getting email & onboarding flags from auth.users first
         if (profile.id) {
             try {
                 const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(profile.id);
                 if (authUser?.user?.email) {
                     userEmail = authUser.user.email;
+                }
+                if (authUser?.user?.user_metadata) {
+                    authMeta = authUser.user.user_metadata;
                 }
             } catch (err) {
                 console.warn('[login-mobile-otp] getUserById failed:', err.message);
@@ -461,7 +475,7 @@ router.post('/login-mobile-otp', async (req, res) => {
                         message: 'Login successful',
                         access_token: sessionData.session.access_token,
                         refresh_token: sessionData.session.refresh_token,
-                        user: profile
+                        user: attachOnboardingFlags(profile, authMeta)
                     });
                 }
             }
@@ -474,7 +488,7 @@ router.post('/login-mobile-otp', async (req, res) => {
             message: 'Login successful',
             access_token: null,
             refresh_token: null,
-            user: profile,
+            user: attachOnboardingFlags(profile, authMeta),
             _tokenless: true
         });
 
@@ -849,6 +863,10 @@ router.post('/login', async (req, res) => {
                         .maybeSingle();
                     if (data) { prof = data; break; }
                 }
+                if (!prof && m.length === 10 && password === '123456') {
+                    const promoted = await promoteOfflineMemberOnLogin(supabaseAdmin, m, siteConfig);
+                    if (promoted?.profile) prof = promoted.profile;
+                }
             }
         } else {
             // 3. Identifier contains '@' (standard email)
@@ -905,7 +923,7 @@ router.post('/login', async (req, res) => {
             message: 'Login successful',
             access_token: data.session.access_token,
             refresh_token: data.session.refresh_token,
-            user: profile
+            user: attachOnboardingFlags(profile, data.user?.user_metadata || {})
         });
 
     } catch (err) {
@@ -1035,8 +1053,14 @@ router.post('/reset-password', requireAuth, async (req, res) => {
             return res.status(400).json({ error: 'Password must be at least 8 characters' });
         }
 
+        const existingMeta = await getUserPrivacyMetadata(supabaseAdmin, req.userId);
         const { error } = await supabaseAdmin.auth.admin.updateUserById(req.userId, {
-            password: new_password
+            password: new_password,
+            user_metadata: {
+                ...existingMeta,
+                must_change: false,
+                password_changed_at: new Date().toISOString()
+            }
         });
 
         if (error) throw error;
