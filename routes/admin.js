@@ -2392,9 +2392,60 @@ router.get('/manual-payments/:id/screenshot', requireAdmin, (req, res) => {
     for (const sk of sitesToRead) {
         const mp = loadSiteJson(sk, 'manual_payments.json', { items: [] });
         const item = (mp.items || []).find(i => String(i.id) === String(req.params.id));
-        if (item) return res.json({ url: item.screenshot_url || '/images/vevaha-logo.png' });
+        if (item) {
+            if (!item.screenshot_path && !item.screenshot_url && !item.storage_path) {
+                return res.json({ url: '/images/vevaha-logo.png' });
+            }
+            if (/^https?:\/\//i.test(item.screenshot_url || '')) {
+                return res.json({ url: item.screenshot_url });
+            }
+            return res.json({ url: `/api/admin/manual-payments/${encodeURIComponent(req.params.id)}/screenshot-file?site=${encodeURIComponent(sk)}` });
+        }
     }
     res.json({ url: '/images/vevaha-logo.png' });
+});
+
+router.get('/manual-payments/:id/screenshot-file', requireAdmin, async (req, res) => {
+    try {
+        const ctx = resolveSiteContext(req, res);
+        if (!ctx) return;
+        const sitesToRead = ctx.siteKey === 'all' ? ctx.allowedSites : [ctx.siteKey];
+        let foundSite = null, item = null;
+        for (const sk of sitesToRead) {
+            const mp = loadSiteJson(sk, 'manual_payments.json', { items: [] });
+            const match = (mp.items || []).find(i => String(i.id) === String(req.params.id));
+            if (match) { foundSite = sk; item = match; break; }
+        }
+        if (!item) return res.status(404).send('Screenshot not found');
+
+        const rawRel = String(item.screenshot_path || item.screenshot_url || '').replace(/^\/+/, '');
+        if (rawRel && rawRel.startsWith('uploads/')) {
+            const roots = [
+                path.join(__dirname, '..'),
+                getSiteMeta(foundSite)?.projectDir,
+                foundSite === 'vishvakarma' ? path.resolve(__dirname, '..', '..', 'vishwakarma_matrimony') : null,
+                foundSite === 'remarriage' ? path.resolve(__dirname, '..', '..', 'remarriage_matrimony') : null
+            ].filter(Boolean);
+
+            for (const root of roots) {
+                const uploadsRoot = path.resolve(root, 'uploads');
+                const candidate = path.resolve(root, rawRel);
+                if (candidate.startsWith(uploadsRoot + path.sep) && fs.existsSync(candidate)) {
+                    return res.sendFile(candidate);
+                }
+            }
+        }
+
+        if (item.storage_path) {
+            const db = getSupabaseForSite(foundSite);
+            const signedUrl = await getSignedDocumentUrl(db, 'documents', item.storage_path);
+            if (signedUrl) return res.redirect(signedUrl);
+        }
+
+        return res.sendFile(path.join(__dirname, '..', 'images', 'vevaha-logo.png'));
+    } catch (err) {
+        res.status(500).send(err.message);
+    }
 });
 
 router.post('/manual-payments/:id/approve', requireAdmin, async (req, res) => {
