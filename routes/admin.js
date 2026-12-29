@@ -44,6 +44,9 @@ const {
     normalizeSharedSites,
     getSharedSitesFromMeta,
     invalidateCrossSiteCache,
+    loadCrossSiteMap,
+    getCrossSiteSharingContext,
+    profileBelongsToSite,
     safeWriteProfile
 } = require('../lib/site-isolation');
 
@@ -429,19 +432,25 @@ router.get('/me', requireAdmin, (req, res) => {
 // ══════════════════════════════════════════════════════════════
 async function computeSiteSummary(siteKey, schema) {
     const db = getSupabaseForSite(siteKey);
-    const { data: profiles } = await applyAdminSiteScope(
-        db.from('profiles').select('id, member_id, plan_name, membership_status, is_verified, is_blocked, hide_photo, profile_status, marital_status, created_at'),
-        schema, siteKey, 'profiles'
-    );
-    const profList = profiles || [];
+    const [sharingCtx, metaMap] = await Promise.all([
+        getCrossSiteSharingContext(db, siteKey),
+        loadCrossSiteMap(db)
+    ]);
 
-    const { count: totalOffline } = await applyAdminSiteScope(
-        db.from('offline_members').select('id', { count: 'exact', head: true }),
-        schema, siteKey, 'offline_members'
+    const { data: rawProfiles } = await applyAdminSiteScope(
+        db.from('profiles').select('id, member_id, site_key, caste, plan_name, membership_status, is_verified, is_blocked, hide_photo, profile_status, marital_status, created_at'),
+        schema, siteKey, 'profiles', ALL_SITE_KEYS, sharingCtx
     );
+    const profList = (rawProfiles || []).filter(p => profileBelongsToSite(p, siteKey, metaMap.get(p.id)));
+
+    const { data: offlineRows } = await applyAdminSiteScope(
+        db.from('offline_members').select('id'),
+        schema, siteKey, 'offline_members', ALL_SITE_KEYS, sharingCtx
+    );
+    const offlineIds = (offlineRows || []).map(r => r.id);
 
     const { data: payments } = await applyAdminSiteScope(
-        db.from('payments').select('amount, status, created_at, user_id'),
+        db.from('payments').select('id, amount, status, created_at, user_id'),
         schema, siteKey, 'payments'
     );
 
@@ -465,23 +474,31 @@ async function computeSiteSummary(siteKey, schema) {
     const todayReg = profList.filter(p => p.created_at >= startOfToday).length;
     const ongoingDivorce = profList.filter(p => isOngoingDivorceRestricted(p)).length;
 
+    const dbTag = process.env[`${siteKey.toUpperCase()}_SUPABASE_URL`] || 'shared';
+
     return {
-        siteKey,
-        name: SITES[siteKey].name,
-        shortName: SITES[siteKey].shortName,
-        memberIdPrefix: SITES[siteKey].memberIdPrefix,
-        color: SITES[siteKey].color,
-        live_members: profList.length,
-        offline_members: totalOffline || 0,
-        verified_members: profList.filter(p => p.is_verified && !p.is_blocked).length,
-        paid_subscribers: paidSubs,
-        pending_kyc: pendingKyc,
-        today_registrations: todayReg,
-        blocked_members: blockedCount,
-        ongoing_divorce_cases: ongoingDivorce,
-        total_revenue: Math.round(totalRevenue),
-        revenue_this_month: Math.round(monthRevenue),
-        paid_transactions: paidRows.length
+        summary: {
+            siteKey,
+            name: SITES[siteKey].name,
+            shortName: SITES[siteKey].shortName,
+            memberIdPrefix: SITES[siteKey].memberIdPrefix,
+            color: SITES[siteKey].color,
+            live_members: profList.length,
+            offline_members: offlineIds.length,
+            verified_members: profList.filter(p => p.is_verified && !p.is_blocked).length,
+            paid_subscribers: paidSubs,
+            pending_kyc: pendingKyc,
+            today_registrations: todayReg,
+            blocked_members: blockedCount,
+            ongoing_divorce_cases: ongoingDivorce,
+            total_revenue: Math.round(totalRevenue),
+            revenue_this_month: Math.round(monthRevenue),
+            paid_transactions: paidRows.length
+        },
+        profList,
+        offlineIds,
+        paidRows,
+        dbTag
     };
 }
 
@@ -495,11 +512,26 @@ router.get('/stats', requireAdmin, async (req, res) => {
 
         const sitesToCompute = siteKey === 'all' ? allowedSites : [siteKey];
         const breakdown = {};
+        const uniqueProfiles = new Map();
+        const uniqueOffline = new Set();
+        const uniquePaid = new Map();
+
         for (const k of sitesToCompute) {
-            breakdown[k] = await computeSiteSummary(k, schema);
+            const part = await computeSiteSummary(k, schema);
+            breakdown[k] = part.summary;
+            part.profList.forEach(p => { if (p?.id && !uniqueProfiles.has(p.id)) uniqueProfiles.set(p.id, p); });
+            part.offlineIds.forEach(oid => uniqueOffline.add(`${part.dbTag}:${oid}`));
+            part.paidRows.forEach(pay => {
+                const payKey = pay?.id ? `${part.dbTag}:${pay.id}` : `${part.dbTag}:${pay.user_id}:${pay.created_at}:${pay.amount}`;
+                if (!uniquePaid.has(payKey)) uniquePaid.set(payKey, pay);
+            });
         }
 
-        const sumField = (f) => Object.values(breakdown).reduce((s, b) => s + (b[f] || 0), 0);
+        const now = new Date();
+        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+        const allUniqueProfs = Array.from(uniqueProfiles.values());
+        const allUniquePaid = Array.from(uniquePaid.values());
 
         // Enquiries count
         let newEnquiries = 0;
@@ -510,28 +542,30 @@ router.get('/stats', requireAdmin, async (req, res) => {
             newEnquiries = count || 0;
         } catch (_) {}
 
-        const totalOffline = sumField('offline_members');
+        const totalOffline = uniqueOffline.size;
         const payload = {
             site: siteKey,
             sites_breakdown: breakdown,
-            total_live_members: sumField('live_members'),
+            total_live_members: allUniqueProfs.length,
             offline_members: totalOffline,
             offline_active: totalOffline,
             offline_hidden: 0,
             offline_activated: 0,
-            activated_members: sumField('verified_members'),
-            paid_subscribers: sumField('paid_subscribers'),
-            pending_kyc: sumField('pending_kyc'),
-            today_registrations: sumField('today_registrations'),
-            blocked_members: sumField('blocked_members'),
-            ongoing_divorce_cases: sumField('ongoing_divorce_cases'),
+            activated_members: allUniqueProfs.filter(p => p.is_verified && !p.is_blocked).length,
+            paid_subscribers: allUniqueProfs.filter(p => (p.plan_name && p.plan_name !== 'free') || p.membership_status === 'active').length,
+            pending_kyc: allUniqueProfs.filter(p => (p.is_verified === false || p.is_verified === null || p.profile_status === 'pending_verification') && !String(p.profile_status || '').toLowerCase().includes('rejected')).length,
+            today_registrations: allUniqueProfs.filter(p => p.created_at >= startOfToday).length,
+            blocked_members: allUniqueProfs.filter(p => p.is_blocked === true).length,
+            ongoing_divorce_cases: allUniqueProfs.filter(p => isOngoingDivorceRestricted(p)).length,
             new_enquiries: newEnquiries
         };
 
         if (!isStaff) {
-            payload.total_revenue = sumField('total_revenue');
-            payload.revenue_this_month = sumField('revenue_this_month');
-            payload.paid_transactions = sumField('paid_transactions');
+            const totalRev = allUniquePaid.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            const monthRev = allUniquePaid.filter(p => p.created_at >= startOfMonth).reduce((sum, p) => sum + Number(p.amount || 0), 0);
+            payload.total_revenue = Math.round(totalRev);
+            payload.revenue_this_month = Math.round(monthRev);
+            payload.paid_transactions = allUniquePaid.length;
         }
 
         res.json(payload);
@@ -547,10 +581,11 @@ router.get('/dashboard-insights', requireAdmin, async (req, res) => {
         if (!ctx) return;
         const { siteKey, allowedSites, db } = ctx;
         const schema = await detectSchemaColumns(db);
+        const sharingCtx = siteKey !== 'all' ? await getCrossSiteSharingContext(db, siteKey) : null;
 
         const { data: allProfiles } = await applyAdminSiteScope(
-            db.from('profiles').select('id, member_id, full_name, mobile_number, plan_name, plan_expiry_date, membership_status, last_seen, created_at, profile_picture_url, site_key'),
-            schema, siteKey, 'profiles', allowedSites
+            db.from('profiles').select('id, member_id, full_name, mobile_number, plan_name, plan_expiry_date, membership_status, last_seen, created_at, profile_picture_url, site_key, caste'),
+            schema, siteKey, 'profiles', allowedSites, sharingCtx
         );
         const profs = allProfiles || [];
 
@@ -756,8 +791,9 @@ router.get('/members', requireAdmin, async (req, res) => {
         }
 
         // Live Members from profiles
+        const sharingCtx = siteKey !== 'all' ? await getCrossSiteSharingContext(db, siteKey) : null;
         let q = db.from('profiles').select('*', { count: 'exact' });
-        q = applyAdminSiteScope(q, schema, siteKey, 'profiles', allowedSites);
+        q = applyAdminSiteScope(q, schema, siteKey, 'profiles', allowedSites, sharingCtx);
 
         if (search && search.trim()) {
             const s = search.trim();
@@ -1447,28 +1483,29 @@ router.get('/kyc', requireAdmin, async (req, res) => {
         if (!ctx) return;
         const { siteKey, allowedSites, db } = ctx;
         const schema = await detectSchemaColumns(db);
+        const sharingCtx = siteKey !== 'all' ? await getCrossSiteSharingContext(db, siteKey) : null;
         const statusTab = req.query.status || 'pending';
         const search = (req.query.search || '').trim().toLowerCase();
 
         let pQ = db.from('profiles').select('id', { count: 'exact', head: true })
             .or('is_verified.eq.false,is_verified.is.null,profile_status.eq.pending_verification')
             .not('profile_status', 'ilike', '%rejected%');
-        pQ = applyAdminSiteScope(pQ, schema, siteKey, 'profiles', allowedSites);
+        pQ = applyAdminSiteScope(pQ, schema, siteKey, 'profiles', allowedSites, sharingCtx);
         const { count: pendingCount } = await pQ;
 
         let vQ = db.from('profiles').select('id', { count: 'exact', head: true })
             .eq('is_verified', true)
             .not('profile_status', 'eq', 'pending_verification')
             .not('profile_status', 'ilike', '%rejected%');
-        vQ = applyAdminSiteScope(vQ, schema, siteKey, 'profiles', allowedSites);
+        vQ = applyAdminSiteScope(vQ, schema, siteKey, 'profiles', allowedSites, sharingCtx);
         const { count: verifiedCount } = await vQ;
 
         let rQ = db.from('profiles').select('id', { count: 'exact', head: true }).or('profile_status.ilike.%rejected%');
-        rQ = applyAdminSiteScope(rQ, schema, siteKey, 'profiles', allowedSites);
+        rQ = applyAdminSiteScope(rQ, schema, siteKey, 'profiles', allowedSites, sharingCtx);
         const { count: rejectedCount } = await rQ;
 
         let q = db.from('profiles').select('*');
-        q = applyAdminSiteScope(q, schema, siteKey, 'profiles', allowedSites);
+        q = applyAdminSiteScope(q, schema, siteKey, 'profiles', allowedSites, sharingCtx);
 
         if (statusTab === 'verified') {
             q = q.eq('is_verified', true)
@@ -1811,10 +1848,11 @@ router.get('/credentials', requireAdmin, async (req, res) => {
         const statusFilter = String(req.query.status || 'all').toLowerCase();
         const search = (req.query.search || '').trim().toLowerCase();
 
+        const sharingCtx = ctx.siteKey !== 'all' ? await getCrossSiteSharingContext(ctx.db, ctx.siteKey) : null;
         let q = ctx.db.from('profiles')
             .select('id, member_id, full_name, mobile_number, email_address, gender, city, profile_picture_url, is_blocked, created_at, last_seen, site_key')
             .not('mobile_number', 'is', null);
-        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites, sharingCtx);
 
         if (search) {
             q = q.or(`member_id.ilike.%${search}%,full_name.ilike.%${search}%,mobile_number.ilike.%${search}%,city.ilike.%${search}%`);
@@ -2238,11 +2276,12 @@ router.get('/ledger/member-search', requireAdmin, async (req, res) => {
         if (!qStr) return res.json({ rows: [] });
 
         const schema = await detectSchemaColumns(ctx.db);
+        const sharingCtx = ctx.siteKey !== 'all' ? await getCrossSiteSharingContext(ctx.db, ctx.siteKey) : null;
         let q = ctx.db.from('profiles')
             .select('id, member_id, full_name, mobile_number, plan_name, plan_expiry_date, profile_picture_url, site_key')
             .or(`member_id.ilike.%${qStr}%,full_name.ilike.%${qStr}%,mobile_number.ilike.%${qStr}%`)
             .limit(10);
-        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites, sharingCtx);
         const { data } = await q;
 
         res.json({ rows: data || [] });
@@ -2853,12 +2892,13 @@ router.get('/share/profiles', requireAdmin, async (req, res) => {
         if (!ctx) return;
         const schema = await detectSchemaColumns(ctx.db);
         const limit = Math.min(100, parseInt(req.query.limit) || 20);
+        const sharingCtx = ctx.siteKey !== 'all' ? await getCrossSiteSharingContext(ctx.db, ctx.siteKey) : null;
         let q = ctx.db.from('profiles')
             .select('id, member_id, full_name, gender, date_of_birth, education, city, caste, subcaste, plan_name, profile_picture_url, hide_photo, is_verified, created_at, site_key')
             .eq('is_verified', true)
             .eq('hide_photo', false)
             .limit(limit);
-        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites, sharingCtx);
         const { data } = await q;
 
         const rows = (data || []).map(r => ({
@@ -2916,12 +2956,13 @@ router.get('/usage', requireAdmin, async (req, res) => {
         const ctx = resolveSiteContext(req, res);
         if (!ctx) return;
         const schema = await detectSchemaColumns(ctx.db);
+        const sharingCtx = ctx.siteKey !== 'all' ? await getCrossSiteSharingContext(ctx.db, ctx.siteKey) : null;
         let q = ctx.db.from('profiles')
             .select('id, member_id, full_name, mobile_number, city, gender, profile_picture_url, is_blocked, last_seen, plan_name, plan_expiry_date, membership_status, site_key')
             .not('plan_name', 'is', null)
             .neq('plan_name', 'free')
             .limit(100);
-        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites);
+        q = applyAdminSiteScope(q, schema, ctx.siteKey, 'profiles', ctx.allowedSites, sharingCtx);
         const { data } = await q;
 
         const rows = (data || []).map(r => {
